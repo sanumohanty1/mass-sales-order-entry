@@ -1,0 +1,60 @@
+# Mass Sales Order Entry for Oracle Fusion
+
+A small Windows app that reads a spreadsheet of sales orders and creates and submits them in
+Oracle Fusion Cloud Order Management through the `salesOrdersForOrderHub` REST API.
+
+## Getting started
+
+1. Download `MassSalesOrderEntry-windows.zip` from the latest release (or the latest build) and unzip it.
+2. Run `MassSalesOrderEntry.exe`. Windows SmartScreen may warn because the file is not code-signed:
+   click **More info → Run anyway**.
+3. On first run, enter:
+   * **Fusion URL**, for example `https://abcd-dev1.fa.us2.oraclecloud.com`
+   * **Username** and **Password** (basic auth). Click **Test connection**, then **Save**.
+
+   The URL and username are saved in `%APPDATA%\MassSalesOrderEntry\settings.json`.
+   The password is saved in **Windows Credential Manager** (entry `MassSalesOrderEntry`), never in a plain file.
+   Change them later with **Connection settings…**.
+4. Click **Browse…**, choose your order spreadsheet, then:
+   * **Check file only** validates the file without sending anything to Fusion.
+   * **Create orders in Fusion** creates and submits every valid order.
+5. A results workbook is saved next to your input file
+   (`<name>_results_<timestamp>.xlsx`) with each row's status, Fusion order number and any error message.
+
+## Spreadsheet layout
+
+Use `Order_Template.xlsx`. The first sheet is read; column order does not matter, headers are matched by name.
+
+| Column | Required | Sent to Fusion as |
+|---|---|---|
+| Business Unit | Yes | `BusinessUnitName`, `RequestingBusinessUnitName` |
+| Customer | Yes | `BuyingPartyName` |
+| Order Type | Yes | `TransactionTypeCode` |
+| Customer Purchase Order | No | `CustomerPONumber` |
+| Requested Date | No | line `RequestedShipDate` |
+| Line# | Yes | line number |
+| Item | Yes | line `ProductNumber` |
+| Quantity | Yes | line `OrderedQuantity` |
+| UOM | No (default *Each*) | line `OrderedUOM` |
+| Payment Terms | No | line `PaymentTerms` |
+| Warehouse | No | line `RequestedFulfillmentOrganizationCode` |
+| Currency | No (default *USD*) | `TransactionalCurrencyCode` |
+
+**Grouping rule:** a row with `Line# = 1` starts a new order. Following rows with Line# 2, 3, … are
+lines of that order. Header values (business unit, customer, order type, PO, currency) are taken
+from line 1; if a later line has a different value, that order is flagged and not sent.
+
+Each order gets a unique source reference `MSO-<timestamp>-<n>` (source system `OPS` by default,
+changeable in settings), shown in the results file so you can trace it in Fusion.
+
+## Building from source
+
+```
+pip install -r requirements.txt pyinstaller
+pyinstaller --onefile --windowed --name MassSalesOrderEntry --hidden-import keyring.backends.Windows run_app.py
+```
+
+GitHub Actions builds the exe on every push to `main` (download it from the run's artifacts) and
+attaches it to a release whenever a `v*` tag is pushed.
+
+Run tests with `python -m pytest tests`.

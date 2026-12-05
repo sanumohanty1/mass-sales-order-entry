@@ -1,0 +1,7 @@
+__pycache__/
+build/
+dist/
+*.spec
+.venv/
+*_results_*.xlsx
+*_check_*.xlsx
