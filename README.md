@@ -54,7 +54,7 @@ pip install -r requirements.txt pyinstaller
 pyinstaller --onefile --windowed --name MassSalesOrderEntry --hidden-import keyring.backends.Windows run_app.py
 ```
 
-GitHub Actions builds the exe on every push to `main` (download it from the run's artifacts) and
-attaches it to a release whenever a `v*` tag is pushed.
+GitHub Actions builds the exe on every push to `main` and publishes it as a release named after the
+version in `mso/__init__.py`. Bump that version to publish a new release.
 
 Run tests with `python -m pytest tests`.
