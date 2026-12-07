@@ -33,7 +33,7 @@ Use `Order_Template.xlsx`. The first sheet is read; column order does not matter
 | Bill To Customer Account | No | `billToCustomer.AccountNumber` |
 | Ship To Customer Name | No | `shipToCustomer.PartyName` |
 | Ship To Address | No | matched to the customer's site, sent as `shipToCustomer.SiteId` |
-| Ship To Site | No | site number, used instead of the address when an address matches more than one site |
+| Ship To Site | No | the customer's site number; looked up in Fusion and sent as `shipToCustomer.SiteId` |
 | Order Type | Yes | `TransactionTypeCode` |
 | Customer Purchase Order | No | `CustomerPONumber` |
 | Requested Date | No | line `RequestedShipDate` |
@@ -45,7 +45,9 @@ Use `Order_Template.xlsx`. The first sheet is read; column order does not matter
 | Warehouse | No | line `RequestedFulfillmentOrganizationCode` |
 | Currency | No (default *USD*) | `TransactionalCurrencyCode` |
 
-**Ship-to lookup:** when a ship-to name and address are given, the app reads that customer's
+**Ship-to lookup:** when a ship-to name and Ship To Site number are given, the app finds that site
+number among the customer's addresses in Fusion and sends its id; an unknown site number flags the order.
+If you use Ship To Address instead, the app reads that customer's
 addresses from Fusion (`/crmRestApi/resources/11.13.18.05/accounts`) and picks the one whose first
 address line and 5-digit ZIP match, e.g. `44201 NOBEL DR,Alameda,Fremont, CA 94538` matches
 `44201 Nobel Dr`, ZIP `94538`. If no address matches, that order is flagged and not sent. If the user

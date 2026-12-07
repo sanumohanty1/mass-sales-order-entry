@@ -311,11 +311,14 @@ class ShipToResolver:
             order.ship_to = base
             return
         addrs, problem = self._addresses(str(h["ship_to_name"]))
+        site_no = _text_id(h["ship_to_site"]) if h.get("ship_to_site") not in (None, "") else None
         if addrs is None:
+            if site_no and not h.get("ship_to_address"):
+                order.errors.append(f"Ship-to: could not look up site {site_no}, {problem}")
+                return
             order.ship_to = base
             order.notes.append(f"Ship-to sent as text, {problem}")
             return
-        site_no = _text_id(h["ship_to_site"]) if h.get("ship_to_site") not in (None, "") else None
         hit, problem = match_site(addrs, h.get("ship_to_address"), site_no)
         if hit is None:
             order.errors.append(f"Ship-to: {problem}")

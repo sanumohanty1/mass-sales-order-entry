@@ -210,3 +210,27 @@ def test_lookup_unavailable_falls_back_to_text(tmp_path, server, monkeypatch):
     res.resolve(o)
     assert not o.errors and o.ship_to["Address1"] == "44201 NOBEL DR"
     assert "sent as text" in o.notes[0]
+
+
+def test_ship_to_site_number(tmp_path, server):
+    FakeFusion.received.clear()
+    head = [("Ship To Site" if h == "Ship To Address" else h) for h in NEW_HEAD]
+    rows = [list(r) for r in NEW_ROWS[:2]]
+    for r in rows:
+        r[5] = 1002
+    path = make_book(tmp_path, rows, head)
+    _, rs, lookup = engine.read_rows(path)
+    orders = engine.group_orders(rs, lookup)
+    engine.process_orders(orders, engine.Settings(server, "u", "p"), "B3")
+    assert orders[0].status == "Created", orders[0].message
+    post = [b for _, _, b in FakeFusion.received if b][0]
+    assert post["shipToCustomer"] == [{"PartyName": "TD SYNNEX CORP", "SiteId": 300000222, "PartyId": 777}]
+
+
+def test_ship_to_site_number_unknown(tmp_path, server):
+    head = [("Ship To Site" if h == "Ship To Address" else h) for h in NEW_HEAD]
+    rows = [list(NEW_ROWS[0])]
+    rows[0][5] = 17008
+    orders = load(tmp_path, rows, head)
+    engine.process_orders(orders, engine.Settings(server, "u", "p"), "B4")
+    assert orders[0].status == "Invalid" and "site number 17008 not found" in orders[0].message
