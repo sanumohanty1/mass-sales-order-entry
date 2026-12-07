@@ -29,6 +29,11 @@ Use `Order_Template.xlsx`. The first sheet is read; column order does not matter
 |---|---|---|
 | Business Unit | Yes | `BusinessUnitName`, `RequestingBusinessUnitName` |
 | Customer | Yes | `BuyingPartyName` |
+| Bill To Customer Name | No | `billToCustomer.PartyName` |
+| Bill To Customer Account | No | `billToCustomer.AccountNumber` |
+| Ship To Customer Name | No | `shipToCustomer.PartyName` |
+| Ship To Address | No | matched to the customer's site, sent as `shipToCustomer.SiteId` |
+| Ship To Site | No | site number, used instead of the address when an address matches more than one site |
 | Order Type | Yes | `TransactionTypeCode` |
 | Customer Purchase Order | No | `CustomerPONumber` |
 | Requested Date | No | line `RequestedShipDate` |
@@ -40,8 +45,15 @@ Use `Order_Template.xlsx`. The first sheet is read; column order does not matter
 | Warehouse | No | line `RequestedFulfillmentOrganizationCode` |
 | Currency | No (default *USD*) | `TransactionalCurrencyCode` |
 
+**Ship-to lookup:** when a ship-to name and address are given, the app reads that customer's
+addresses from Fusion (`/crmRestApi/resources/11.13.18.05/accounts`) and picks the one whose first
+address line and 5-digit ZIP match, e.g. `44201 NOBEL DR,Alameda,Fremont, CA 94538` matches
+`44201 Nobel Dr`, ZIP `94538`. If no address matches, that order is flagged and not sent. If the user
+is not allowed to read accounts, the address is sent as text and Fusion resolves it. **Check file only**
+also runs this lookup when a connection is saved, so you can check ship-tos before creating orders.
+
 **Grouping rule:** a row with `Line# = 1` starts a new order. Following rows with Line# 2, 3, … are
-lines of that order. Header values (business unit, customer, order type, PO, currency) are taken
+lines of that order. Header values (business unit, customer, bill-to, ship-to, order type, PO, currency) are taken
 from line 1; if a later line has a different value, that order is flagged and not sent.
 
 Each order gets a unique source reference `MSO-<timestamp>-<n>` (source system `OPS` by default,

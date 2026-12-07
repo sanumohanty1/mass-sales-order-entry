@@ -26,9 +26,16 @@ COLUMN_ALIASES = {
     "payment_terms": ["paymentterms", "terms"],
     "warehouse": ["warehouse", "shipfrom", "fulfillmentorganization", "organization"],
     "currency": ["currency", "currencycode"],
+    "bill_to_name": ["billtocustomername", "billtocustomer", "billtoname"],
+    "bill_to_account": ["billtocustomeraccount", "billtoaccount", "billtoaccountnumber",
+                        "billtocustomeraccountnumber"],
+    "ship_to_name": ["shiptocustomername", "shiptocustomer", "shiptoname"],
+    "ship_to_address": ["shiptoaddress", "shiptocustomeraddress"],
+    "ship_to_site": ["shiptosite", "shiptositenumber", "shiptositeid"],
 }
 
-HEADER_KEYS = ["business_unit", "customer", "order_type", "customer_po", "currency"]
+HEADER_KEYS = ["business_unit", "customer", "order_type", "customer_po", "currency",
+               "bill_to_name", "bill_to_account", "ship_to_name", "ship_to_address", "ship_to_site"]
 REQUIRED = ["business_unit", "customer", "order_type", "line_number", "item", "quantity"]
 
 
@@ -49,6 +56,8 @@ class Order:
     status: str = ""          # "Created", "Failed", "Invalid", "Valid"
     order_number: str = ""
     message: str = ""
+    ship_to: dict | None = None   # resolved shipToCustomer entry
+    notes: list[str] = field(default_factory=list)
 
     @property
     def header(self) -> dict:
@@ -186,6 +195,137 @@ def _fmt_date(v):
     return None
 
 
+def _text_id(v) -> str:
+    """Turn 45001.0 into '45001'; leave other text alone."""
+    if isinstance(v, float) and v.is_integer():
+        v = int(v)
+    return str(v).strip()
+
+
+def parse_address(text: str) -> dict:
+    """Split '44201 NOBEL DR,Alameda,Fremont, CA 94538' into Address1/City/State/PostalCode."""
+    parts = [p.strip() for p in str(text).split(",") if p.strip()]
+    out = {}
+    if not parts:
+        return out
+    m = re.match(r"^([A-Za-z]{2})\s+(\d{5}(?:-\d{4})?)$", parts[-1])
+    if m and len(parts) >= 2:
+        out["State"], out["PostalCode"] = m.group(1).upper(), m.group(2)
+        parts = parts[:-1]
+    out["Address1"] = parts[0]
+    if len(parts) >= 2:
+        out["City"] = parts[-1]
+    if len(parts) >= 3:
+        out["Address2"] = ", ".join(parts[1:-1])
+    return out
+
+
+def ship_to_from_sheet(h: dict) -> dict:
+    """shipToCustomer entry built only from spreadsheet values (no lookup)."""
+    ship = {}
+    if h.get("ship_to_name"):
+        ship["PartyName"] = str(h["ship_to_name"])
+    site = h.get("ship_to_site")
+    if site not in (None, "") and _text_id(site).isdigit() and len(_text_id(site)) >= 10:
+        ship["SiteId"] = int(_text_id(site))
+    elif h.get("ship_to_address"):
+        a = parse_address(h["ship_to_address"])
+        ship.update({k: v for k, v in a.items() if k != "Address2"})
+    return ship
+
+
+def _addr_key(text) -> str:
+    return re.sub(r"[^a-z0-9]", "", str(text or "").lower())
+
+
+def match_site(addresses: list[dict], sheet_address: str | None, site_number: str | None):
+    """Pick one Fusion address. Returns (address or None, problem text)."""
+    if site_number:
+        hits = [a for a in addresses if _text_id(a.get("AddressNumber") or "") == site_number]
+        if len(hits) == 1:
+            return hits[0], ""
+        return None, f"site number {site_number} not found for this customer"
+    if not sheet_address:
+        return None, ""
+    want = parse_address(sheet_address)
+    a1, pc = _addr_key(want.get("Address1")), (want.get("PostalCode") or "")[:5]
+    hits = [a for a in addresses if _addr_key(a.get("Address1")) == a1
+            and (not pc or str(a.get("PostalCode") or "")[:5] == pc)]
+    if len(hits) > 1:
+        ship_hits = [a for a in hits if _is_ship_to(a)]
+        hits = ship_hits or hits
+    if len(hits) == 1:
+        return hits[0], ""
+    if not hits:
+        return None, f"no address of this customer matches '{sheet_address}'"
+    return None, f"{len(hits)} addresses match '{sheet_address}'; add a Ship To Site number"
+
+
+def _is_ship_to(addr: dict) -> bool:
+    for p in addr.get("AddressPurpose") or []:
+        if str(p.get("Purpose") or "").upper().startswith("SHIP"):
+            return True
+    return False
+
+
+ACCOUNTS_PATH = "/crmRestApi/resources/11.13.18.05/accounts"
+
+
+class ShipToResolver:
+    """Look up the ship-to customer's addresses in Fusion to find the site id."""
+
+    def __init__(self, session: requests.Session, settings: "Settings"):
+        self.session, self.settings = session, settings
+        self.cache: dict[str, tuple[list | None, str]] = {}
+
+    def _addresses(self, name: str):
+        if name in self.cache:
+            return self.cache[name]
+        url = self.settings.base_url.rstrip("/") + ACCOUNTS_PATH
+        q = name.replace("'", "''")
+        try:
+            r = self.session.get(url, timeout=60, auth=(self.settings.username, self.settings.password),
+                                 headers={"Accept": "application/json"},
+                                 params={"q": f"OrganizationName='{q}'", "expand": "Address,Address.AddressPurpose",
+                                         "onlyData": "true", "limit": 25})
+        except requests.RequestException as exc:
+            res = (None, f"address lookup failed: {exc}")
+        else:
+            if r.status_code != 200:
+                res = (None, f"address lookup not available ({_error_text(r)[:200]})")
+            else:
+                items = r.json().get("items", [])
+                addrs = []
+                for acct in items:
+                    for a in acct.get("Address") or []:
+                        a["_PartyId"] = acct.get("PartyId")
+                        addrs.append(a)
+                res = (addrs, "" if items else f"customer '{name}' not found")
+        self.cache[name] = res
+        return res
+
+    def resolve(self, order: Order) -> None:
+        h = order.header
+        base = ship_to_from_sheet(h)
+        if "SiteId" in base or not h.get("ship_to_name") or not (h.get("ship_to_address") or h.get("ship_to_site")):
+            order.ship_to = base
+            return
+        addrs, problem = self._addresses(str(h["ship_to_name"]))
+        if addrs is None:
+            order.ship_to = base
+            order.notes.append(f"Ship-to sent as text, {problem}")
+            return
+        site_no = _text_id(h["ship_to_site"]) if h.get("ship_to_site") not in (None, "") else None
+        hit, problem = match_site(addrs, h.get("ship_to_address"), site_no)
+        if hit is None:
+            order.errors.append(f"Ship-to: {problem}")
+            return
+        order.ship_to = {"PartyName": str(h["ship_to_name"]), "SiteId": hit.get("AddressId")}
+        if hit.get("_PartyId"):
+            order.ship_to["PartyId"] = hit["_PartyId"]
+        order.notes.append(f"Ship-to site {hit.get('AddressNumber') or hit.get('AddressId')}")
+
+
 def _num(v):
     f = float(v)
     return int(f) if f.is_integer() else f
@@ -214,6 +354,16 @@ def build_payload(order: Order, settings: Settings, src_number: str) -> dict:
     }
     if h.get("customer_po") not in (None, ""):
         payload["CustomerPONumber"] = str(h["customer_po"])
+    bill = {}
+    if h.get("bill_to_name"):
+        bill["PartyName"] = str(h["bill_to_name"])
+    if h.get("bill_to_account") not in (None, ""):
+        bill["AccountNumber"] = _text_id(h["bill_to_account"])
+    if bill:
+        payload["billToCustomer"] = [bill]
+    ship = order.ship_to if order.ship_to is not None else ship_to_from_sheet(h)
+    if ship:
+        payload["shipToCustomer"] = [ship]
     for row in order.rows:
         v = row.values
         line_no = str(_as_int(v["line_number"]))
@@ -300,6 +450,7 @@ def process_orders(orders: list[Order], settings: Settings, batch_id: str,
                    validate_only: bool = False,
                    should_stop: Callable[[], bool] | None = None) -> None:
     session = requests.Session()
+    resolver = ShipToResolver(session, settings) if settings.base_url and settings.password else None
     total = len(orders)
     for i, order in enumerate(orders, start=1):
         if should_stop and should_stop():
@@ -307,14 +458,19 @@ def process_orders(orders: list[Order], settings: Settings, batch_id: str,
                 if not o.status:
                     o.status, o.message = "Skipped", "Run was stopped"
             break
+        if order.status != "Invalid" and resolver:
+            resolver.resolve(order)
+            if order.errors:
+                order.status, order.message = "Invalid", "; ".join(order.errors)
         if order.status != "Invalid":
+            notes = ("; " + "; ".join(order.notes)) if order.notes else ""
             if validate_only:
-                order.status, order.message = "Valid", "Passed checks (not sent)"
+                order.status, order.message = "Valid", "Passed checks (not sent)" + notes
             else:
                 payload = build_payload(order, settings, source_number(batch_id, i))
                 ok, number, msg = create_order(session, settings, payload)
                 order.status = "Created" if ok else "Failed"
-                order.order_number, order.message = number, msg
+                order.order_number, order.message = number, msg + (notes if ok else "")
         if progress:
             progress(i, total, order)
 

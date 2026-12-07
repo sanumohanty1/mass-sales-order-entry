@@ -98,6 +98,21 @@ class FakeFusion(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(json.dumps({"OrderNumber": "100234", "StatusCode": "OPEN"}).encode())
 
+    def do_GET(self):
+        FakeFusion.received.append((self.path, self.headers.get("Authorization"), None))
+        if "accounts" in self.path and "SYNNEX" in self.path:
+            body = {"items": [{"PartyId": 777, "OrganizationName": "TD SYNNEX CORP", "Address": [
+                {"AddressId": 300000111, "AddressNumber": "1001", "Address1": "44201 Nobel Dr",
+                 "City": "Fremont", "State": "CA", "PostalCode": "94538-3178"},
+                {"AddressId": 300000222, "AddressNumber": "1002", "Address1": "1 Main St",
+                 "City": "Clearwater", "State": "FL", "PostalCode": "33760"}]}]}
+        else:
+            body = {"items": []}
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        self.wfile.write(json.dumps(body).encode())
+
     def log_message(self, *a):
         pass
 
@@ -128,3 +143,70 @@ def test_end_to_end(tmp_path, server):
     assert ws.cell(1, 12).value == "Result Status"
     assert ws.cell(2, 13).value == "100234" and ws.cell(3, 13).value == "100234"
     assert ws.cell(5, 12).value == "Failed"
+
+
+NEW_HEAD = ['Business Unit', 'Customer', 'Bill To Customer Name', 'Bill To customer Account',
+            'Ship To Customer Name', 'Ship To Address', 'Order Type', 'Customer Purchase Order',
+            'Requested Date', 'Line#', 'Item', 'Payment Terms', 'Warehouse', 'Quantity', 'UOM']
+ADDR = '44201 NOBEL DR,Alameda,Fremont, CA 94538'
+NEW_ROWS = [
+    ['ERGO US BU', 'TD SYNNEX CORP', 'TD SYNNEX CORP', 45001, 'TD SYNNEX CORP', ADDR, 'GENERAL',
+     'PO1', D, 1, 'SV42-6301-1', '30 Net', None, 1, 'Each'],
+    ['ERGO US BU', 'TD SYNNEX CORP', 'TD SYNNEX CORP', 45001, 'TD SYNNEX CORP', ADDR, 'GENERAL',
+     'PO1', D, 2, 'SV42-6102-1', '30 Net', None, 1, 'Each'],
+    ['ERGO US BU', 'TD SYNNEX CORP', 'TD SYNNEX CORP', 45001, 'TD SYNNEX CORP', '9 Nowhere Rd, Fremont, CA 94538',
+     'GENERAL', 'PO2', D, 1, 'SV42-6301-1', '30 Net', None, 1, 'Each'],
+]
+
+
+def test_parse_address():
+    a = engine.parse_address(ADDR)
+    assert a == {"Address1": "44201 NOBEL DR", "Address2": "Alameda", "City": "Fremont",
+                 "State": "CA", "PostalCode": "94538"}
+
+
+def test_new_template_payload_without_lookup(tmp_path):
+    o = load(tmp_path, NEW_ROWS, NEW_HEAD)[0]
+    p = engine.build_payload(o, SETTINGS, "S1")
+    assert p["billToCustomer"] == [{"PartyName": "TD SYNNEX CORP", "AccountNumber": "45001"}]
+    assert p["shipToCustomer"][0]["PartyName"] == "TD SYNNEX CORP"
+    assert p["shipToCustomer"][0]["Address1"] == "44201 NOBEL DR"
+    assert p["lines"][0]["OrderedQuantity"] == 1
+
+
+def test_ship_to_differs_between_lines_is_flagged(tmp_path):
+    rows = [list(r) for r in NEW_ROWS[:2]]
+    rows[1][5] = '1 Main St, Clearwater, FL 33760'
+    o = load(tmp_path, rows, NEW_HEAD)[0]
+    assert o.status == "Invalid" and "ship to address" in o.message
+
+
+def test_ship_to_lookup_end_to_end(tmp_path, server):
+    FakeFusion.received.clear()
+    path = make_book(tmp_path, NEW_ROWS, NEW_HEAD)
+    _, rs, lookup = engine.read_rows(path)
+    orders = engine.group_orders(rs, lookup)
+    engine.process_orders(orders, engine.Settings(server, "u", "p"), "B2")
+    assert orders[0].status == "Created", orders[0].message
+    assert "Ship-to site 1001" in orders[0].message
+    assert orders[1].status == "Invalid" and "no address of this customer matches" in orders[1].message
+    posts = [b for path_, _, b in FakeFusion.received if b]
+    assert len(posts) == 1
+    assert posts[0]["shipToCustomer"] == [{"PartyName": "TD SYNNEX CORP", "SiteId": 300000111, "PartyId": 777}]
+    assert posts[0]["billToCustomer"][0]["AccountNumber"] == "45001"
+    gets = [path_ for path_, _, b in FakeFusion.received if b is None]
+    assert len(gets) == 1  # cached per customer
+
+
+def test_lookup_unavailable_falls_back_to_text(tmp_path, server, monkeypatch):
+    monkeypatch.setattr(engine, "ACCOUNTS_PATH", "/nope")
+    class R:
+        status_code = 403
+        text = "Forbidden"
+        def json(self): raise ValueError
+    o = load(tmp_path, NEW_ROWS[:1], NEW_HEAD)[0]
+    res = engine.ShipToResolver(None, SETTINGS)
+    res.session = type("S", (), {"get": lambda *a, **k: R()})()
+    res.resolve(o)
+    assert not o.errors and o.ship_to["Address1"] == "44201 NOBEL DR"
+    assert "sent as text" in o.notes[0]
