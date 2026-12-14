@@ -100,7 +100,12 @@ class FakeFusion(BaseHTTPRequestHandler):
 
     def do_GET(self):
         FakeFusion.received.append((self.path, self.headers.get("Authorization"), None))
-        if "accounts" in self.path and "SYNNEX" in self.path:
+        if "fndStaticLookups" in self.path:
+            body = {"items": [
+                {"LookupCode": "GENERAL", "Meaning": "General Order", "EnabledFlag": "Y"},
+                {"LookupCode": "STD", "Meaning": "Standard Order", "EnabledFlag": "Y"},
+                {"LookupCode": "OLD", "Meaning": "Old Type", "EnabledFlag": "N"}]}
+        elif "accounts" in self.path and "SYNNEX" in self.path:
             body = {"items": [{"PartyId": 777, "OrganizationName": "TD SYNNEX CORP", "Address": [
                 {"AddressId": 300000111, "AddressNumber": "1001", "Address1": "44201 Nobel Dr",
                  "City": "Fremont", "State": "CA", "PostalCode": "94538-3178"},
@@ -135,8 +140,10 @@ def test_end_to_end(tmp_path, server):
     assert [o.status for o in orders] == ["Created", "Failed"]
     assert orders[0].order_number == "100234"
     assert "ACME is not valid" in orders[1].message
-    assert FakeFusion.received[0][0] == engine.API_PATH
-    assert FakeFusion.received[0][1].startswith("Basic ")
+    first_post = [r for r in FakeFusion.received if r[2]][0]
+    assert first_post[0] == engine.API_PATH
+    assert first_post[1].startswith("Basic ")
+    assert first_post[2]["TransactionTypeCode"] == "GENERAL"  # code given directly still works
     out = tmp_path / "out.xlsx"
     engine.write_results(path, orders, str(out), "B1")
     ws = openpyxl.load_workbook(out).active
@@ -194,7 +201,7 @@ def test_ship_to_lookup_end_to_end(tmp_path, server):
     assert len(posts) == 1
     assert posts[0]["shipToCustomer"] == [{"PartyName": "TD SYNNEX CORP", "SiteId": 300000111, "PartyId": 777}]
     assert posts[0]["billToCustomer"][0]["AccountNumber"] == "45001"
-    gets = [path_ for path_, _, b in FakeFusion.received if b is None]
+    gets = [path_ for path_, _, b in FakeFusion.received if b is None and "accounts" in path_]
     assert len(gets) == 1  # cached per customer
 
 
@@ -234,3 +241,20 @@ def test_ship_to_site_number_unknown(tmp_path, server):
     orders = load(tmp_path, rows, head)
     engine.process_orders(orders, engine.Settings(server, "u", "p"), "B4")
     assert orders[0].status == "Invalid" and "site number 17008 not found" in orders[0].message
+
+
+def test_order_type_name_to_code(tmp_path, server):
+    FakeFusion.received.clear()
+    rows = [list(r) for r in NEW_ROWS[:3]]
+    rows[0][6] = rows[1][6] = "Standard Order"
+    rows[2][6] = "Old Type"
+    rows[2][5] = ADDR
+    orders = load(tmp_path, rows, NEW_HEAD)
+    engine.process_orders(orders, engine.Settings(server, "u", "p"), "B5")
+    assert orders[0].status == "Created", orders[0].message
+    post = [b for _, _, b in FakeFusion.received if b][0]
+    assert post["TransactionTypeCode"] == "STD"
+    assert orders[1].status == "Invalid" and "Order type 'Old Type' not found" in orders[1].message
+    assert "General Order, Standard Order" in orders[1].message
+    lookups = [p for p, _, b in FakeFusion.received if b is None and "fndStaticLookups" in p]
+    assert len(lookups) == 1

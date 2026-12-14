@@ -57,6 +57,7 @@ class Order:
     order_number: str = ""
     message: str = ""
     ship_to: dict | None = None   # resolved shipToCustomer entry
+    order_type_code: str | None = None
     notes: list[str] = field(default_factory=list)
 
     @property
@@ -329,6 +330,64 @@ class ShipToResolver:
         order.notes.append(f"Ship-to site {hit.get('AddressNumber') or hit.get('AddressId')}")
 
 
+LOOKUPS_PATH = "/fscmRestApi/resources/11.13.18.05/fndStaticLookups"
+
+
+class OrderTypeResolver:
+    """Translate the order type shown on the order page (e.g. 'Standard Order') into its code."""
+
+    def __init__(self, session: requests.Session, settings: "Settings"):
+        self.session, self.settings = session, settings
+        self.loaded = False
+        self.by_text: dict[str, str] = {}
+        self.names: list[str] = []
+        self.problem = ""
+
+    def _load(self):
+        self.loaded = True
+        url = self.settings.base_url.rstrip("/") + LOOKUPS_PATH
+        try:
+            r = self.session.get(url, timeout=60, auth=(self.settings.username, self.settings.password),
+                                 headers={"Accept": "application/json"},
+                                 params={"finder": "LookupTypeFinder;BindLookupType=ORA_DOO_ORDER_TYPES",
+                                         "onlyData": "true", "limit": 500})
+        except requests.RequestException as exc:
+            self.problem = f"order type lookup failed: {exc}"
+            return
+        if r.status_code != 200:
+            self.problem = f"order type lookup not available ({_error_text(r)[:200]})"
+            return
+        for it in r.json().get("items", []):
+            if it.get("EnabledFlag") not in (None, "Y", True):
+                continue
+            code, meaning = it.get("LookupCode"), it.get("Meaning")
+            if not code:
+                continue
+            self.by_text[str(code).strip().upper()] = code
+            if meaning:
+                self.by_text[str(meaning).strip().upper()] = code
+                self.names.append(str(meaning))
+        if not self.by_text:
+            self.problem = "no order types returned by Fusion"
+
+    def resolve(self, order: Order) -> None:
+        if not self.loaded:
+            self._load()
+        value = str(order.header.get("order_type") or "").strip()
+        if not value:
+            return
+        if self.problem:
+            order.order_type_code = value
+            order.notes.append(f"Order type sent as written, {self.problem}")
+            return
+        code = self.by_text.get(value.upper())
+        if code is None:
+            order.errors.append(f"Order type '{value}' not found in Fusion. Valid order types: "
+                                + ", ".join(sorted(self.names)))
+            return
+        order.order_type_code = code
+
+
 def _num(v):
     f = float(v)
     return int(f) if f.is_integer() else f
@@ -347,7 +406,7 @@ def build_payload(order: Order, settings: Settings, src_number: str) -> dict:
         "BusinessUnitName": h["business_unit"],
         "RequestingBusinessUnitName": h["business_unit"],
         "BuyingPartyName": h["customer"],
-        "TransactionTypeCode": h["order_type"],
+        "TransactionTypeCode": order.order_type_code or str(h["order_type"]),
         "TransactionalCurrencyCode": h.get("currency") or settings.currency,
         "FreezePriceFlag": False,
         "FreezeShippingChargeFlag": False,
@@ -453,7 +512,9 @@ def process_orders(orders: list[Order], settings: Settings, batch_id: str,
                    validate_only: bool = False,
                    should_stop: Callable[[], bool] | None = None) -> None:
     session = requests.Session()
-    resolver = ShipToResolver(session, settings) if settings.base_url and settings.password else None
+    online = bool(settings.base_url and settings.password)
+    resolver = ShipToResolver(session, settings) if online else None
+    types = OrderTypeResolver(session, settings) if online else None
     total = len(orders)
     for i, order in enumerate(orders, start=1):
         if should_stop and should_stop():
@@ -462,6 +523,7 @@ def process_orders(orders: list[Order], settings: Settings, batch_id: str,
                     o.status, o.message = "Skipped", "Run was stopped"
             break
         if order.status != "Invalid" and resolver:
+            types.resolve(order)
             resolver.resolve(order)
             if order.errors:
                 order.status, order.message = "Invalid", "; ".join(order.errors)

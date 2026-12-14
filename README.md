@@ -34,7 +34,7 @@ Use `Order_Template.xlsx`. The first sheet is read; column order does not matter
 | Ship To Customer Name | No | `shipToCustomer.PartyName` |
 | Ship To Address | No | matched to the customer's site, sent as `shipToCustomer.SiteId` |
 | Ship To Site | No | the customer's site number; looked up in Fusion and sent as `shipToCustomer.SiteId` |
-| Order Type | Yes | `TransactionTypeCode` |
+| Order Type | Yes | the order type name shown on the order page (or its code); looked up and sent as `TransactionTypeCode` |
 | Customer Purchase Order | No | `CustomerPONumber` |
 | Requested Date | No | line `RequestedShipDate` |
 | Line# | Yes | line number |
@@ -53,6 +53,11 @@ address line and 5-digit ZIP match, e.g. `44201 NOBEL DR,Alameda,Fremont, CA 945
 `44201 Nobel Dr`, ZIP `94538`. If no address matches, that order is flagged and not sent. If the user
 is not allowed to read accounts, the address is sent as text and Fusion resolves it. **Check file only**
 also runs this lookup when a connection is saved, so you can check ship-tos before creating orders.
+
+**Order type lookup:** the app reads the order types from Fusion (lookup `ORA_DOO_ORDER_TYPES`
+via `/fscmRestApi/resources/11.13.18.05/fndStaticLookups`) and converts the name to its code. An unknown
+order type flags the order and the message lists the valid names. If the lookup isn't permitted, the
+value is sent as written.
 
 **Grouping rule:** a row with `Line# = 1` starts a new order. Following rows with Line# 2, 3, … are
 lines of that order. Header values (business unit, customer, bill-to, ship-to, order type, PO, currency) are taken
