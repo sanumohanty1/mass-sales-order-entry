@@ -33,13 +33,14 @@ COLUMN_ALIASES = {
     "ship_to_name": ["shiptocustomername", "shiptocustomer", "shiptoname"],
     "ship_to_address": ["shiptoaddress", "shiptocustomeraddress"],
     "ship_to_site": ["shiptosite", "shiptositenumber", "shiptositeid"],
+    "customer_number": ["customernumber", "partynumber", "registryid", "customerpartynumber"],
     "shipping_instructions": ["shippinginstructions", "shipinstructions", "shippinginstruction"],
     "packing_instructions": ["packinginstructions", "packinstructions", "packinginstruction"],
     "freight_terms": ["freightterms", "freightterm", "freighttermscode"],
     "ship_method": ["shipmethod", "shippingmethod", "shipvia"],
 }
 
-HEADER_KEYS = ["business_unit", "customer", "order_type", "customer_po", "currency",
+HEADER_KEYS = ["business_unit", "customer", "customer_number", "order_type", "customer_po", "currency",
                "bill_to_name", "bill_to_account", "ship_to_name", "ship_to_address", "ship_to_site",
                "shipping_instructions", "packing_instructions", "freight_terms", "ship_method"]
 REQUIRED = ["business_unit", "customer", "order_type", "line_number", "item", "quantity"]
@@ -67,6 +68,9 @@ class Order:
     freight_terms_code: str | None = None
     ship_method: dict | None = None
     ship_to_used: str = ""
+    customer_used: str = ""
+    buying_party_id: int | None = None
+    bill_to_account_id: int | None = None
     source_ref: str = ""
     notes: list[str] = field(default_factory=list)
 
@@ -368,61 +372,176 @@ def _get_all(session, settings, path: str, params: dict, max_pages: int = 20):
     return items, ""
 
 
-class ShipToResolver:
-    """Look up the ship-to customer's addresses in Fusion to find the site id."""
+class CustomerResolver:
+    """Pin the exact Fusion customer for each order, then find the ship-to site.
+
+    The customer is taken from, in order: the Customer Number column (party number),
+    the bill-to account when it belongs to the customer named, or a unique name match.
+    """
 
     def __init__(self, session: requests.Session, settings: "Settings"):
         self.session, self.settings = session, settings
-        self.cache: dict[str, tuple[list | None, str]] = {}
+        self.party_cache: dict[tuple, tuple] = {}
+        self.acct_cache: dict[str, tuple] = {}
 
-    def _addresses(self, name: str):
-        if name in self.cache:
-            return self.cache[name]
-        q = name.replace("'", "''")
-        items, problem = _get_all(self.session, self.settings, ACCOUNTS_PATH,
-                                  {"q": f"OrganizationName='{q}'",
-                                   "expand": "Address,Address.AddressPurpose", "limit": 25}, max_pages=1)
+    # ---- Fusion calls (cached)
+    def _parties(self, q: str):
+        if q not in self.party_cache:
+            items, problem = _get_all(self.session, self.settings, ACCOUNTS_PATH,
+                                      {"q": q, "expand": "Address,Address.AddressPurpose", "limit": 25},
+                                      max_pages=1)
+            self.party_cache[q] = (items, f"customer {problem}" if items is None else "")
+        return self.party_cache[q]
+
+    def parties_by_name(self, name: str):
+        return self._parties(f"OrganizationName='{_q(name)}'")
+
+    def party_by_number(self, number: str):
+        items, problem = self._parties(f"PartyNumber='{_q(number)}'")
         if items is None:
-            res = (None, f"address {problem}")
-        else:
-            addrs = []
-            for acct in items:
-                for a in acct.get("Address") or []:
-                    a["_PartyId"] = acct.get("PartyId")
-                    addrs.append(a)
-            res = (addrs, "" if items else f"customer '{name}' not found")
-        self.cache[name] = res
-        return res
+            return None, problem
+        return (items[0] if items else {}), ""
+
+    def account(self, number: str):
+        """Customer account by account number -> ({CustomerAccountId, PartyNumber, CustomerName} or {}, problem)."""
+        if number not in self.acct_cache:
+            items, problem = _get_all(self.session, self.settings, ACCOUNT_SITES_PATH,
+                                      {"finder": f"ReceivablesCustomerAccountFinder;AccountNumber={number}",
+                                       "limit": 50}, max_pages=1)
+            if items is None:
+                self.acct_cache[number] = (None, f"account {problem}")
+            else:
+                hits = [i for i in items if _text_id(i.get("AccountNumber") or "") == number]
+                self.acct_cache[number] = ((hits[0] if hits else {}), "")
+        return self.acct_cache[number]
+
+    def accounts_for_name(self, name: str) -> str:
+        items, _ = _get_all(self.session, self.settings, ACCOUNT_SITES_PATH,
+                            {"finder": f"ReceivablesCustomerAccountFinder;CustomerName={name}", "limit": 100},
+                            max_pages=1)
+        pairs = sorted({(str(i.get("PartyNumber")), str(i.get("AccountNumber"))) for i in items or []})
+        return "; ".join(f"party {p} account {a}" for p, a in pairs)
+
+    # ---- per order
+    def _pick_by_name(self, name: str, order: Order, role: str):
+        items, problem = self.parties_by_name(name)
+        if items is None:
+            return None, problem
+        if not items:
+            order.errors.append(f"{role} '{name}' not found in Fusion")
+            return None, ""
+        if len(items) > 1:
+            accts = self.accounts_for_name(name)
+            listing = accts or ", ".join(f"party {p.get('PartyNumber')}" for p in items)
+            order.errors.append(f"{len(items)} customers in Fusion are named '{name}' ({listing}). "
+                                f"Add the Bill To Customer Account or a Customer Number to choose one")
+            return None, ""
+        return items[0], ""
 
     def resolve(self, order: Order) -> None:
         h = order.header
+        name = str(h.get("customer") or "").strip()
+        offline = []
+
+        # 1. bill-to account
+        acct = None
+        if h.get("bill_to_account") not in (None, ""):
+            acct_no = _text_id(h["bill_to_account"])
+            acct, problem = self.account(acct_no)
+            if acct is None:
+                offline.append(problem)
+            elif not acct:
+                order.errors.append(f"Bill To Customer Account {acct_no} not found in Fusion")
+            else:
+                order.bill_to_account_id = acct.get("CustomerAccountId")
+                want = h.get("bill_to_name") or name
+                if want and _name_key(want) != _name_key(acct.get("CustomerName")):
+                    order.errors.append(
+                        f"Bill To Customer Account {acct_no} belongs to '{acct.get('CustomerName')}', "
+                        f"not '{want}'")
+
+        # 2. buying customer
+        party = None
+        if h.get("customer_number") not in (None, ""):
+            cnum = _text_id(h["customer_number"])
+            party, problem = self.party_by_number(cnum)
+            if party is None:
+                offline.append(problem)
+            elif not party:
+                order.errors.append(f"Customer Number {cnum} not found in Fusion")
+                party = None
+            elif name and _name_key(name) != _name_key(party.get("OrganizationName")):
+                order.errors.append(f"Customer Number {cnum} is '{party.get('OrganizationName')}', not '{name}'")
+                party = None
+        elif acct and _name_key(acct.get("CustomerName")) == _name_key(name):
+            party, problem = self.party_by_number(str(acct.get("PartyNumber")))
+            if party is None:
+                offline.append(problem)
+            party = party or None
+        elif name:
+            party, problem = self._pick_by_name(name, order, "Customer")
+            if problem:
+                offline.append(problem)
+        if party:
+            order.buying_party_id = party.get("PartyId")
+            order.customer_used = f"{party.get('OrganizationName')} (party {party.get('PartyNumber')})"
+            order.notes.append(f"Customer {order.customer_used}")
+
+        # 3. ship-to
+        self._resolve_ship_to(order, party, acct, offline)
+        if offline:
+            order.notes.append("Customer sent as written, " + offline[0])
+
+    def _resolve_ship_to(self, order: Order, party, acct, offline: list) -> None:
+        h = order.header
         base = ship_to_from_sheet(h)
-        if "SiteId" in base or not h.get("ship_to_name") or not (h.get("ship_to_address") or h.get("ship_to_site")):
+        st_name = str(h.get("ship_to_name") or "").strip()
+        if "SiteId" in base or not st_name or not (h.get("ship_to_address") or h.get("ship_to_site")):
             order.ship_to = base
             return
-        addrs, problem = self._addresses(str(h["ship_to_name"]))
         site_no = _text_id(h["ship_to_site"]) if h.get("ship_to_site") not in (None, "") else None
-        if addrs is None:
+        st_party, problem = None, ""
+        if party and _name_key(st_name) == _name_key(party.get("OrganizationName")):
+            st_party = party
+        elif acct and _name_key(st_name) == _name_key(acct.get("CustomerName")):
+            st_party, problem = self.party_by_number(str(acct.get("PartyNumber")))
+        else:
+            n_err = len(order.errors)
+            st_party, problem = self._pick_by_name(st_name, order, "Ship To Customer")
+            if len(order.errors) > n_err:
+                return
+        if st_party is None or problem:
             if site_no:
-                order.errors.append(f"Ship-to: could not look up site {site_no}, {problem}")
+                order.errors.append(f"Ship-to: could not look up site {site_no}, {problem or 'customer unknown'}")
                 return
             order.ship_to = base
-            order.notes.append(f"Ship-to sent as text, {problem}")
+            if problem:
+                offline.append(problem)
             return
+        addrs = st_party.get("Address") or []
         if not addrs:
-            order.errors.append(f"Ship-to: {problem or 'customer has no addresses'}")
+            order.errors.append(f"Ship-to: '{st_name}' has no addresses in Fusion")
             return
         hit, problem, warn = match_site(addrs, h.get("ship_to_address"), site_no)
         if hit is None:
             order.errors.append(f"Ship-to: {problem}")
             return
-        order.ship_to = {"PartyName": str(h["ship_to_name"]), "SiteId": hit.get("AddressId")}
-        if hit.get("_PartyId"):
-            order.ship_to["PartyId"] = hit["_PartyId"]
+        order.ship_to = {"PartyName": st_name, "SiteId": hit.get("AddressId"), "PartyId": st_party.get("PartyId")}
         order.ship_to_used = f"Site {hit.get('AddressNumber') or hit.get('AddressId')}: {describe_address(hit)}"
         order.notes.append(f"Ship-to {order.ship_to_used}")
         if warn:
             order.notes.append("Warning: " + warn)
+
+
+def _q(text: str) -> str:
+    return str(text).replace("'", "''")
+
+
+def _name_key(text) -> str:
+    return re.sub(r"[^a-z0-9]", "", str(text or "").lower())
+
+
+ACCOUNT_SITES_PATH = "/fscmRestApi/resources/11.13.18.05/customerAccountSitesLOV"
 
 
 LOOKUPS_PATH = "/fscmRestApi/resources/11.13.18.05/fndStaticLookups"
@@ -557,11 +676,15 @@ def build_payload(order: Order, settings: Settings, src_number: str) -> dict:
     }
     if h.get("customer_po") not in (None, ""):
         payload["CustomerPONumber"] = str(h["customer_po"])
+    if order.buying_party_id:
+        payload["BuyingPartyId"] = order.buying_party_id
     bill = {}
     if h.get("bill_to_name"):
         bill["PartyName"] = str(h["bill_to_name"])
     if h.get("bill_to_account") not in (None, ""):
         bill["AccountNumber"] = _text_id(h["bill_to_account"])
+    if order.bill_to_account_id:
+        bill["CustomerAccountId"] = order.bill_to_account_id
     if bill:
         payload["billToCustomer"] = [bill]
     ship = order.ship_to if order.ship_to is not None else ship_to_from_sheet(h)
@@ -665,7 +788,7 @@ def process_orders(orders: list[Order], settings: Settings, next_number: Callabl
     """Check and create orders. next_number() hands out the order number for each order sent."""
     session = requests.Session()
     online = bool(settings.base_url and settings.password)
-    ship_to = ShipToResolver(session, settings) if online else None
+    customers = CustomerResolver(session, settings) if online else None
     types = LookupResolver(session, settings, ["ORA_DOO_ORDER_TYPES"], "order type") if online else None
     freight = LookupResolver(session, settings, ["ORA_FREIGHT_TERMS", "FREIGHT_TERMS"],
                              "freight terms") if online else None
@@ -685,7 +808,7 @@ def process_orders(orders: list[Order], settings: Settings, next_number: Callabl
                 order.freight_terms_code = freight.code_for(h["freight_terms"], order)
             if h.get("ship_method"):
                 order.ship_method = methods.resolve(str(h["ship_method"]), order)
-            ship_to.resolve(order)
+            customers.resolve(order)
             if order.errors:
                 order.status, order.message = "Invalid", "; ".join(order.errors)
         if order.status != "Invalid":

@@ -86,6 +86,29 @@ def test_payload(tmp_path):
     json.dumps(p)
 
 
+SYNNEX_ADDRS = [
+    {"AddressId": 300000111, "AddressNumber": "1001", "Address1": "44201 Nobel Dr",
+     "City": "Fremont", "State": "CA", "PostalCode": "94538-3178"},
+    {"AddressId": 300000222, "AddressNumber": "1002", "Address1": "1 Main St",
+     "City": "Clearwater", "State": "FL", "PostalCode": "33760"}]
+PARTIES = [
+    {"PartyId": 777, "PartyNumber": "P777", "OrganizationName": "TD SYNNEX CORP", "Address": SYNNEX_ADDRS},
+    {"PartyId": 888, "PartyNumber": "P888", "OrganizationName": "ACME", "Address": []},
+    {"PartyId": 901, "PartyNumber": "P901", "OrganizationName": "DUP CO", "Address": [
+        {"AddressId": 501, "AddressNumber": "5001", "Address1": "10 Oak St", "City": "Austin",
+         "State": "TX", "PostalCode": "73301"}]},
+    {"PartyId": 902, "PartyNumber": "P902", "OrganizationName": "DUP CO", "Address": [
+        {"AddressId": 502, "AddressNumber": "5002", "Address1": "10 Oak Street", "City": "Austin",
+         "State": "TX", "PostalCode": "73301"}]},
+]
+ACCOUNTS = [
+    {"AccountNumber": "45001", "CustomerAccountId": 9001, "CustomerName": "TD SYNNEX CORP", "PartyNumber": "P777"},
+    {"AccountNumber": "45002", "CustomerAccountId": 9002, "CustomerName": "TD SYNNEX CORP", "PartyNumber": "P777"},
+    {"AccountNumber": "61001", "CustomerAccountId": 9101, "CustomerName": "DUP CO", "PartyNumber": "P901"},
+    {"AccountNumber": "62001", "CustomerAccountId": 9201, "CustomerName": "DUP CO", "PartyNumber": "P902"},
+]
+
+
 class FakeFusion(BaseHTTPRequestHandler):
     received = []
 
@@ -105,25 +128,31 @@ class FakeFusion(BaseHTTPRequestHandler):
 
     def do_GET(self):
         FakeFusion.received.append((self.path, self.headers.get("Authorization"), None))
-        if "fndStaticLookups" in self.path and "FREIGHT" in self.path:
-            body = {"items": [] if "ORA_FREIGHT_TERMS" in self.path else [
+        from urllib.parse import urlparse, parse_qs
+        qs = {k: v[0] for k, v in parse_qs(urlparse(self.path).query).items()}
+        path = urlparse(self.path).path
+        if "fndStaticLookups" in path and "FREIGHT" in qs.get("finder", ""):
+            body = {"items": [] if "ORA_FREIGHT_TERMS" in qs["finder"] else [
                 {"LookupCode": "PREPAID", "Meaning": "Prepaid", "EnabledFlag": "Y"},
                 {"LookupCode": "COLLECT", "Meaning": "Collect", "EnabledFlag": "Y"}]}
-        elif "carriers" in self.path:
+        elif "carriers" in path:
             body = {"items": [{"CarrierId": 5001, "CarrierName": "UPS", "ActiveFlag": True, "shippingMethods": [
                 {"ShipMethodCode": "UPS-PARCEL-GROUND", "ModeOfTransport": "Parcel", "ServiceLevel": "Ground",
                  "ActiveFlag": True}]}], "hasMore": False}
-        elif "fndStaticLookups" in self.path:
+        elif "fndStaticLookups" in path:
             body = {"items": [
                 {"LookupCode": "GENERAL", "Meaning": "General Order", "EnabledFlag": "Y"},
                 {"LookupCode": "STD", "Meaning": "Standard Order", "EnabledFlag": "Y"},
                 {"LookupCode": "OLD", "Meaning": "Old Type", "EnabledFlag": "N"}]}
-        elif "accounts" in self.path and "SYNNEX" in self.path:
-            body = {"items": [{"PartyId": 777, "OrganizationName": "TD SYNNEX CORP", "Address": [
-                {"AddressId": 300000111, "AddressNumber": "1001", "Address1": "44201 Nobel Dr",
-                 "City": "Fremont", "State": "CA", "PostalCode": "94538-3178"},
-                {"AddressId": 300000222, "AddressNumber": "1002", "Address1": "1 Main St",
-                 "City": "Clearwater", "State": "FL", "PostalCode": "33760"}]}]}
+        elif "customerAccountSitesLOV" in path:
+            f = dict(x.split("=", 1) for x in qs["finder"].split(";", 1)[1].split(","))
+            rows = [a for a in ACCOUNTS if ("AccountNumber" not in f or a["AccountNumber"] == f["AccountNumber"])
+                    and ("CustomerName" not in f or a["CustomerName"] == f["CustomerName"])]
+            body = {"items": rows}
+        elif "accounts" in path:
+            field, value = qs["q"].split("=", 1)
+            value = value.strip("'").replace("''", "'")
+            body = {"items": [p for p in PARTIES if str(p[field]) == value]}
         else:
             body = {"items": []}
         self.send_response(200)
@@ -213,7 +242,9 @@ def test_ship_to_lookup_end_to_end(tmp_path, server):
     posts = [b for path_, _, b in FakeFusion.received if b]
     assert len(posts) == 1
     assert posts[0]["shipToCustomer"] == [{"PartyName": "TD SYNNEX CORP", "SiteId": 300000111, "PartyId": 777}]
-    assert posts[0]["billToCustomer"][0]["AccountNumber"] == "45001"
+    assert posts[0]["billToCustomer"][0] == {"PartyName": "TD SYNNEX CORP", "AccountNumber": "45001",
+                                             "CustomerAccountId": 9001}
+    assert posts[0]["BuyingPartyId"] == 777
     gets = [path_ for path_, _, b in FakeFusion.received if b is None and "accounts" in path_]
     assert len(gets) == 1  # cached per customer
 
@@ -225,11 +256,10 @@ def test_lookup_unavailable_falls_back_to_text(tmp_path, server, monkeypatch):
         text = "Forbidden"
         def json(self): raise ValueError
     o = load(tmp_path, NEW_ROWS[:1], NEW_HEAD)[0]
-    res = engine.ShipToResolver(None, SETTINGS)
-    res.session = type("S", (), {"get": lambda *a, **k: R()})()
+    res = engine.CustomerResolver(type("S", (), {"get": lambda *a, **k: R()})(), SETTINGS)
     res.resolve(o)
     assert not o.errors and o.ship_to["Address1"] == "44201 NOBEL DR"
-    assert "sent as text" in o.notes[0]
+    assert "Customer sent as written" in o.notes[0]
 
 
 def test_ship_to_site_number(tmp_path, server):
@@ -372,3 +402,67 @@ def test_shipping_columns(tmp_path, server):
     assert orders[1].status == "Invalid"
     assert "Freight terms 'Free' not found" in m and "Collect, Prepaid" in m
     assert "Ship method 'FedEx Air' not found" in m and "UPS Parcel Ground" in m
+
+
+
+# ---------------------------------------------------------------- v1.5: duplicate customer names
+
+CUST_HEAD = ['Business Unit', 'Customer', 'Customer Number', 'Bill To Customer Name', 'Bill To Customer Account',
+             'Ship To Customer Name', 'Ship To Address', 'Order Type', 'Line#', 'Item', 'Quantity']
+
+
+def cust_row(customer, number=None, bill_name=None, acct=None, ship_name=None, addr=None, po_line=1):
+    return ['BU', customer, number, bill_name, acct, ship_name, addr, 'GENERAL', po_line, 'X1', 1]
+
+
+def run(tmp_path, server, row):
+    FakeFusion.received.clear()
+    orders = load(tmp_path, [row], CUST_HEAD)
+    engine.process_orders(orders, engine.Settings(server, "u", "p"), numbers())
+    posts = [b for _, _, b in FakeFusion.received if b]
+    return orders[0], (posts[0] if posts else None)
+
+
+def test_duplicate_name_without_account_is_stopped(tmp_path, server):
+    o, post = run(tmp_path, server, cust_row("DUP CO"))
+    assert o.status == "Invalid" and post is None
+    assert "2 customers in Fusion are named 'DUP CO'" in o.message
+    assert "party P901 account 61001" in o.message and "party P902 account 62001" in o.message
+
+
+def test_duplicate_name_pinned_by_account(tmp_path, server):
+    o, post = run(tmp_path, server, cust_row("DUP CO", acct=62001, ship_name="DUP CO",
+                                             addr="10 Oak St, Austin, TX 73301"))
+    assert o.status == "Created", o.message
+    assert post["BuyingPartyId"] == 902
+    assert post["billToCustomer"][0]["CustomerAccountId"] == 9201
+    assert post["shipToCustomer"][0] == {"PartyName": "DUP CO", "SiteId": 502, "PartyId": 902}
+
+
+def test_duplicate_name_pinned_by_customer_number(tmp_path, server):
+    o, post = run(tmp_path, server, cust_row("DUP CO", number="P901"))
+    assert o.status == "Created", o.message
+    assert post["BuyingPartyId"] == 901
+
+
+def test_customer_number_name_mismatch(tmp_path, server):
+    o, post = run(tmp_path, server, cust_row("ACME", number="P901"))
+    assert o.status == "Invalid" and "Customer Number P901 is 'DUP CO', not 'ACME'" in o.message
+
+
+def test_account_belongs_to_someone_else(tmp_path, server):
+    o, post = run(tmp_path, server, cust_row("DUP CO", bill_name="DUP CO", acct=45001))
+    assert o.status == "Invalid"
+    assert "Bill To Customer Account 45001 belongs to 'TD SYNNEX CORP', not 'DUP CO'" in o.message
+
+
+def test_unknown_account_and_customer(tmp_path, server):
+    o, _ = run(tmp_path, server, cust_row("NOBODY INC", acct=11111))
+    assert "Bill To Customer Account 11111 not found" in o.message
+    assert "Customer 'NOBODY INC' not found" in o.message
+
+
+def test_ship_to_customer_ambiguous(tmp_path, server):
+    o, _ = run(tmp_path, server, cust_row("TD SYNNEX CORP", acct=45001, ship_name="DUP CO",
+                                         addr="10 Oak St, Austin, TX 73301"))
+    assert o.status == "Invalid" and "customers in Fusion are named 'DUP CO'" in o.message

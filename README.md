@@ -31,7 +31,8 @@ Use `Order_Template.xlsx`. The first sheet is read; column order does not matter
 | Column | Required | Sent to Fusion as |
 |---|---|---|
 | Business Unit | Yes | `BusinessUnitName`, `RequestingBusinessUnitName` |
-| Customer | Yes | `BuyingPartyName` |
+| Customer | Yes | `BuyingPartyName`, plus `BuyingPartyId` once the customer is identified (see below) |
+| Customer Number | No | the customer's party number (Registry ID); picks the customer directly |
 | Bill To Customer Name | No | `billToCustomer.PartyName` |
 | Bill To Customer Account | No | `billToCustomer.AccountNumber` |
 | Ship To Customer Name | No | `shipToCustomer.PartyName` |
@@ -51,6 +52,18 @@ Use `Order_Template.xlsx`. The first sheet is read; column order does not matter
 | Payment Terms | No | line `PaymentTerms` |
 | Warehouse | No | line `RequestedFulfillmentOrganizationCode` |
 | Currency | No (default *USD*) | `TransactionalCurrencyCode` |
+
+**Identifying the customer:** several customers can share a name, so the app pins the exact one:
+1. **Customer Number** column, if filled in. Stops the order if that number belongs to a differently named customer.
+2. Otherwise the **Bill To Customer Account**, when that account belongs to the customer named.
+3. Otherwise the name, if exactly one customer has it. If several do, the order is stopped and the
+   message lists each one's party number and account numbers.
+
+The bill-to account is checked too: if it belongs to a different customer than Bill To Customer Name
+(or Customer, when that is blank) the order is stopped. Ship-to sites are searched only within the
+identified customer (or the ship-to customer, identified the same way). Lookups use
+`/crmRestApi/resources/11.13.18.05/accounts` and `/fscmRestApi/resources/11.13.18.05/customerAccountSitesLOV`;
+if the user may not read them, names are sent as written.
 
 **Ship-to lookup:** the app reads the ship-to customer's addresses from Fusion
 (`/crmRestApi/resources/11.13.18.05/accounts`).
