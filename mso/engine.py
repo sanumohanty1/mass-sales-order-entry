@@ -385,21 +385,41 @@ class CustomerResolver:
         self.acct_cache: dict[str, tuple] = {}
 
     # ---- Fusion calls (cached)
-    def _parties(self, q: str):
-        if q not in self.party_cache:
-            items, problem = _get_all(self.session, self.settings, ACCOUNTS_PATH,
-                                      {"q": q, "expand": "Address,Address.AddressPurpose", "limit": 25},
-                                      max_pages=1)
-            self.party_cache[q] = (items, f"customer {problem}" if items is None else "")
-        return self.party_cache[q]
+    def _parties(self, queries: list[str]):
+        """Search customers. Tries the Sales 'accounts' resource, then the Customer Hub
+        'hubOrganizations' resource (which also lists customers that are not sales accounts).
+        Returns (items or None if every call failed, problem text)."""
+        key = tuple(queries)
+        if key in self.party_cache:
+            return self.party_cache[key]
+        problems, any_ok = [], False
+        for path, label in ((ACCOUNTS_PATH, "accounts"), (HUB_ORGS_PATH, "hubOrganizations")):
+            for q in queries:
+                items = None
+                for expand in ("Address,Address.AddressPurpose", "Address"):
+                    items, problem = _get_all(self.session, self.settings, path,
+                                              {"q": q, "expand": expand, "limit": 25}, max_pages=1)
+                    if items is not None:
+                        break
+                if items is None:
+                    problems.append(f"{label}: {problem}")
+                    break           # this resource is not usable; skip its other queries
+                any_ok = True
+                if items:
+                    self.party_cache[key] = (items, "")
+                    return self.party_cache[key]
+        res = ([] if any_ok else None, "; ".join(dict.fromkeys(problems)))
+        self.party_cache[key] = res
+        return res
 
     def parties_by_name(self, name: str):
-        return self._parties(f"OrganizationName='{_q(name)}'")
+        return self._parties([f"OrganizationName='{_q(name)}'",
+                              f"UPPER(OrganizationName)='{_q(name.upper())}'"])
 
     def party_by_number(self, number: str):
-        items, problem = self._parties(f"PartyNumber='{_q(number)}'")
+        items, problem = self._parties([f"PartyNumber='{_q(number)}'"])
         if items is None:
-            return None, problem
+            return None, f"customer {problem}"
         return (items[0] if items else {}), ""
 
     def account(self, number: str):
@@ -426,9 +446,10 @@ class CustomerResolver:
     def _pick_by_name(self, name: str, order: Order, role: str):
         items, problem = self.parties_by_name(name)
         if items is None:
-            return None, problem
+            return None, f"customer {problem}"
         if not items:
-            order.errors.append(f"{role} '{name}' not found in Fusion")
+            extra = f" (lookup notes: {problem})" if problem else ""
+            order.errors.append(f"{role} '{name}' not found in Fusion{extra}")
             return None, ""
         if len(items) > 1:
             accts = self.accounts_for_name(name)
@@ -491,6 +512,8 @@ class CustomerResolver:
         self._resolve_ship_to(order, party, acct, offline)
         if offline:
             order.notes.append("Customer sent as written, " + offline[0])
+        if order.errors and offline:
+            order.errors.append("Lookup problems: " + "; ".join(dict.fromkeys(offline)))
 
     def _resolve_ship_to(self, order: Order, party, acct, offline: list) -> None:
         h = order.header
@@ -541,6 +564,7 @@ def _name_key(text) -> str:
     return re.sub(r"[^a-z0-9]", "", str(text or "").lower())
 
 
+HUB_ORGS_PATH = "/crmRestApi/resources/11.13.18.05/hubOrganizations"
 ACCOUNT_SITES_PATH = "/fscmRestApi/resources/11.13.18.05/customerAccountSitesLOV"
 
 

@@ -62,7 +62,8 @@ Use `Order_Template.xlsx`. The first sheet is read; column order does not matter
 The bill-to account is checked too: if it belongs to a different customer than Bill To Customer Name
 (or Customer, when that is blank) the order is stopped. Ship-to sites are searched only within the
 identified customer (or the ship-to customer, identified the same way). Lookups use
-`/crmRestApi/resources/11.13.18.05/accounts` and `/fscmRestApi/resources/11.13.18.05/customerAccountSitesLOV`;
+`/crmRestApi/resources/11.13.18.05/accounts`, then `/crmRestApi/resources/11.13.18.05/hubOrganizations`
+(which also lists customers that are not sales accounts; names are matched ignoring case), and `/fscmRestApi/resources/11.13.18.05/customerAccountSitesLOV`;
 if the user may not read them, names are sent as written.
 
 **Ship-to lookup:** the app reads the ship-to customer's addresses from Fusion

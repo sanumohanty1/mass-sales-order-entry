@@ -92,7 +92,9 @@ SYNNEX_ADDRS = [
     {"AddressId": 300000222, "AddressNumber": "1002", "Address1": "1 Main St",
      "City": "Clearwater", "State": "FL", "PostalCode": "33760"}]
 PARTIES = [
-    {"PartyId": 777, "PartyNumber": "P777", "OrganizationName": "TD SYNNEX CORP", "Address": SYNNEX_ADDRS},
+    {"PartyId": 777, "PartyNumber": "P777", "OrganizationName": "TD SYNNEX CORP", "Address": SYNNEX_ADDRS,
+     "_sales": False},   # a customer that is not a sales account: only the Customer Hub lists it
+    {"PartyId": 778, "PartyNumber": "P778", "OrganizationName": "Mixed Case Inc", "Address": []},
     {"PartyId": 888, "PartyNumber": "P888", "OrganizationName": "ACME", "Address": []},
     {"PartyId": 901, "PartyNumber": "P901", "OrganizationName": "DUP CO", "Address": [
         {"AddressId": 501, "AddressNumber": "5001", "Address1": "10 Oak St", "City": "Austin",
@@ -111,6 +113,7 @@ ACCOUNTS = [
 
 class FakeFusion(BaseHTTPRequestHandler):
     received = []
+    hub_only = False
 
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
@@ -149,10 +152,16 @@ class FakeFusion(BaseHTTPRequestHandler):
             rows = [a for a in ACCOUNTS if ("AccountNumber" not in f or a["AccountNumber"] == f["AccountNumber"])
                     and ("CustomerName" not in f or a["CustomerName"] == f["CustomerName"])]
             body = {"items": rows}
-        elif "accounts" in path:
+        elif "accounts" in path or "hubOrganizations" in path:
+            if FakeFusion.hub_only and "accounts" in path:
+                self.send_response(403); self.end_headers(); return
             field, value = qs["q"].split("=", 1)
             value = value.strip("'").replace("''", "'")
-            body = {"items": [p for p in PARTIES if str(p[field]) == value]}
+            up = field.startswith("UPPER(")
+            field = field[6:-1] if up else field
+            pool = PARTIES if "hubOrganizations" in path else [p for p in PARTIES if p.get("_sales", True)]
+            body = {"items": [{k: v for k, v in p.items() if k != "_sales"} for p in pool
+                              if (str(p[field]).upper() if up else str(p[field])) == value]}
         else:
             body = {"items": []}
         self.send_response(200)
@@ -466,3 +475,33 @@ def test_ship_to_customer_ambiguous(tmp_path, server):
     o, _ = run(tmp_path, server, cust_row("TD SYNNEX CORP", acct=45001, ship_name="DUP CO",
                                          addr="10 Oak St, Austin, TX 73301"))
     assert o.status == "Invalid" and "customers in Fusion are named 'DUP CO'" in o.message
+
+
+
+def test_customer_found_in_hub_when_not_a_sales_account(tmp_path, server):
+    # no bill-to account: must find TD SYNNEX CORP by name through hubOrganizations
+    o, post = run(tmp_path, server, cust_row("TD SYNNEX CORP", ship_name="TD SYNNEX CORP",
+                                             addr="44201 Nobel Drive, Fremont, CA 94538"))
+    assert o.status == "Created", o.message
+    assert post["BuyingPartyId"] == 777 and post["shipToCustomer"][0]["SiteId"] == 300000111
+
+
+def test_customer_name_case_insensitive(tmp_path, server):
+    o, post = run(tmp_path, server, cust_row("MIXED CASE INC"))
+    assert o.status == "Created", o.message
+    assert post["BuyingPartyId"] == 778
+
+
+def test_sales_accounts_resource_forbidden(tmp_path, server):
+    FakeFusion.hub_only = True
+    try:
+        o, post = run(tmp_path, server, cust_row("TD SYNNEX CORP", acct=45001))
+    finally:
+        FakeFusion.hub_only = False
+    assert o.status == "Created", o.message
+    assert post["BuyingPartyId"] == 777
+
+
+def test_not_found_message_explains_lookup(tmp_path, server):
+    o, _ = run(tmp_path, server, cust_row("NOBODY INC"))
+    assert "Customer 'NOBODY INC' not found in Fusion" in o.message
