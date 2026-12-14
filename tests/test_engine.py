@@ -7,6 +7,11 @@ import openpyxl
 import pytest
 
 from mso import engine
+from mso.numbering import OrderNumberer
+
+
+def numbers(initials="AM"):
+    return OrderNumberer(initials, today=lambda: dt.date(2026, 12, 13)).next
 
 HEAD = ['Business Unit', 'Customer', 'Order Type', 'Customer Purchase Order', 'Requested Date',
         'Line#', 'Item', 'Quantity', 'UOM', 'Payment Terms', 'Warehouse']
@@ -100,7 +105,15 @@ class FakeFusion(BaseHTTPRequestHandler):
 
     def do_GET(self):
         FakeFusion.received.append((self.path, self.headers.get("Authorization"), None))
-        if "fndStaticLookups" in self.path:
+        if "fndStaticLookups" in self.path and "FREIGHT" in self.path:
+            body = {"items": [] if "ORA_FREIGHT_TERMS" in self.path else [
+                {"LookupCode": "PREPAID", "Meaning": "Prepaid", "EnabledFlag": "Y"},
+                {"LookupCode": "COLLECT", "Meaning": "Collect", "EnabledFlag": "Y"}]}
+        elif "carriers" in self.path:
+            body = {"items": [{"CarrierId": 5001, "CarrierName": "UPS", "ActiveFlag": True, "shippingMethods": [
+                {"ShipMethodCode": "UPS-PARCEL-GROUND", "ModeOfTransport": "Parcel", "ServiceLevel": "Ground",
+                 "ActiveFlag": True}]}], "hasMore": False}
+        elif "fndStaticLookups" in self.path:
             body = {"items": [
                 {"LookupCode": "GENERAL", "Meaning": "General Order", "EnabledFlag": "Y"},
                 {"LookupCode": "STD", "Meaning": "Standard Order", "EnabledFlag": "Y"},
@@ -136,7 +149,7 @@ def test_end_to_end(tmp_path, server):
     _, rs, lookup = engine.read_rows(path)
     orders = engine.group_orders(rs, lookup)
     s = engine.Settings(server, "user", "pw")
-    engine.process_orders(orders, s, "B1")
+    engine.process_orders(orders, s, numbers())
     assert [o.status for o in orders] == ["Created", "Failed"]
     assert orders[0].order_number == "100234"
     assert "ACME is not valid" in orders[1].message
@@ -145,7 +158,7 @@ def test_end_to_end(tmp_path, server):
     assert first_post[1].startswith("Basic ")
     assert first_post[2]["TransactionTypeCode"] == "GENERAL"  # code given directly still works
     out = tmp_path / "out.xlsx"
-    engine.write_results(path, orders, str(out), "B1")
+    engine.write_results(path, orders, str(out))
     ws = openpyxl.load_workbook(out).active
     assert ws.cell(1, 12).value == "Result Status"
     assert ws.cell(2, 13).value == "100234" and ws.cell(3, 13).value == "100234"
@@ -193,9 +206,9 @@ def test_ship_to_lookup_end_to_end(tmp_path, server):
     path = make_book(tmp_path, NEW_ROWS, NEW_HEAD)
     _, rs, lookup = engine.read_rows(path)
     orders = engine.group_orders(rs, lookup)
-    engine.process_orders(orders, engine.Settings(server, "u", "p"), "B2")
+    engine.process_orders(orders, engine.Settings(server, "u", "p"), numbers())
     assert orders[0].status == "Created", orders[0].message
-    assert "Ship-to site 1001" in orders[0].message
+    assert "Ship-to Site 1001: 44201 Nobel Dr" in orders[0].message
     assert orders[1].status == "Invalid" and "no address of this customer matches" in orders[1].message
     posts = [b for path_, _, b in FakeFusion.received if b]
     assert len(posts) == 1
@@ -228,7 +241,7 @@ def test_ship_to_site_number(tmp_path, server):
     path = make_book(tmp_path, rows, head)
     _, rs, lookup = engine.read_rows(path)
     orders = engine.group_orders(rs, lookup)
-    engine.process_orders(orders, engine.Settings(server, "u", "p"), "B3")
+    engine.process_orders(orders, engine.Settings(server, "u", "p"), numbers())
     assert orders[0].status == "Created", orders[0].message
     post = [b for _, _, b in FakeFusion.received if b][0]
     assert post["shipToCustomer"] == [{"PartyName": "TD SYNNEX CORP", "SiteId": 300000222, "PartyId": 777}]
@@ -239,7 +252,7 @@ def test_ship_to_site_number_unknown(tmp_path, server):
     rows = [list(NEW_ROWS[0])]
     rows[0][5] = 17008
     orders = load(tmp_path, rows, head)
-    engine.process_orders(orders, engine.Settings(server, "u", "p"), "B4")
+    engine.process_orders(orders, engine.Settings(server, "u", "p"), numbers())
     assert orders[0].status == "Invalid" and "site number 17008 not found" in orders[0].message
 
 
@@ -250,7 +263,7 @@ def test_order_type_name_to_code(tmp_path, server):
     rows[2][6] = "Old Type"
     rows[2][5] = ADDR
     orders = load(tmp_path, rows, NEW_HEAD)
-    engine.process_orders(orders, engine.Settings(server, "u", "p"), "B5")
+    engine.process_orders(orders, engine.Settings(server, "u", "p"), numbers())
     assert orders[0].status == "Created", orders[0].message
     post = [b for _, _, b in FakeFusion.received if b][0]
     assert post["TransactionTypeCode"] == "STD"
@@ -258,3 +271,104 @@ def test_order_type_name_to_code(tmp_path, server):
     assert "General Order, Standard Order" in orders[1].message
     lookups = [p for p, _, b in FakeFusion.received if b is None and "fndStaticLookups" in p]
     assert len(lookups) == 1
+
+
+# ---------------------------------------------------------------- v1.4 requirements
+
+def test_order_numbers_daily_sequence(tmp_path):
+    store = tmp_path / "seq.json"
+    day = {"d": dt.date(2026, 12, 13)}
+    n = OrderNumberer("am", store, today=lambda: day["d"])
+    assert n.peek() == "AM20261213100"
+    assert [n.next(), n.next()] == ["AM20261213100", "AM20261213101"]
+    # a later run the same day carries on
+    assert OrderNumberer("AM", store, today=lambda: day["d"]).next() == "AM20261213102"
+    # other initials keep their own count
+    assert OrderNumberer("JS", store, today=lambda: day["d"]).next() == "JS20261213100"
+    day["d"] = dt.date(2026, 12, 14)
+    assert n.next() == "AM20261214100"
+
+
+def test_order_number_sent_and_written(tmp_path, server):
+    FakeFusion.received.clear()
+    path = make_book(tmp_path, GOOD)
+    _, rs, lookup = engine.read_rows(path)
+    orders = engine.group_orders(rs, lookup)
+    engine.process_orders(orders, engine.Settings(server, "u", "p"), numbers())
+    post = [b for _, _, b in FakeFusion.received if b][0]
+    assert post["SourceTransactionNumber"] == "AM20261213100"
+    assert orders[0].source_ref == "AM20261213100"
+    assert orders[1].source_ref == "AM20261213101"   # failed orders still use up a number
+    out = tmp_path / "o.xlsx"
+    engine.write_results(path, orders, str(out))
+    ws = openpyxl.load_workbook(out).active
+    assert ws.cell(1, 14).value == "Source Order Number" and ws.cell(2, 14).value == "AM20261213100"
+
+
+def test_check_only_uses_no_numbers(tmp_path, server):
+    orders = load(tmp_path, GOOD)
+    used = []
+    engine.process_orders(orders, engine.Settings(server, "u", "p"), lambda: used.append(1) or "X",
+                          validate_only=True)
+    assert not used and orders[0].status == "Valid"
+
+
+FUSION_ADDRS = [
+    {"AddressId": 1, "AddressNumber": "1001", "Address1": "44201 Nobel Dr", "City": "Fremont",
+     "State": "CA", "PostalCode": "94538-3178", "AddressPurpose": [{"Purpose": "SHIP_TO"}]},
+    {"AddressId": 2, "AddressNumber": "1002", "Address1": "44210 Nobel Dr", "City": "Fremont",
+     "State": "CA", "PostalCode": "94538", "AddressPurpose": [{"Purpose": "SHIP_TO"}]},
+    {"AddressId": 3, "AddressNumber": "1003", "Address1": "16202 Bay Vista Drive Suite 100",
+     "City": "Clearwater", "State": "FL", "PostalCode": "33760"},
+]
+
+
+@pytest.mark.parametrize("typed,site", [
+    ("44201 NOBEL DRIVE, Fremont, CA 94538", "1001"),
+    ("44201 Nobel Dr., Suite 5, Fremont, CA 94538", "1001"),
+    ("16202 Bay Vista Dr, Clearwater, FL 33760", "1003"),
+    ("16202 Bayvista Dr, Clearwater, FL 33760", "1003"),        # close spelling
+])
+def test_address_matching_tolerant(typed, site):
+    hit, problem, _ = engine.match_site(FUSION_ADDRS, typed, None)
+    assert hit is not None, problem
+    assert hit["AddressNumber"] == site
+
+
+def test_address_no_match_lists_sites():
+    hit, problem, _ = engine.match_site(FUSION_ADDRS, "99 Elm St, Fremont, CA 94538", None)
+    assert hit is None
+    assert "site 1001: 44201 Nobel Dr, Fremont, CA 94538-3178" in problem
+
+
+def test_site_number_wins_with_warning():
+    hit, problem, warn = engine.match_site(FUSION_ADDRS, "16202 Bay Vista Dr, Clearwater, FL 33760", "1001")
+    assert hit["AddressNumber"] == "1001" and not problem
+    assert "does not match site 1001" in warn
+    hit, _, warn = engine.match_site(FUSION_ADDRS, "44201 Nobel Drive, Fremont, CA 94538", "1001")
+    assert warn == ""
+
+
+SHIP_HEAD = NEW_HEAD + ["Shipping Instructions", "Packing Instructions", "Freight Terms", "Ship Method"]
+
+
+def test_shipping_columns(tmp_path, server):
+    FakeFusion.received.clear()
+    extra = ["Call before delivery", "Shrink wrap pallets", "Collect", "UPS-Parcel-Ground"]
+    rows = [list(r) + extra for r in NEW_ROWS[:2]]
+    bad = list(NEW_ROWS[0]) + ["", "", "Free", "FedEx Air"]
+    bad[7] = "PO9"
+    rows.append(bad)
+    orders = load(tmp_path, rows, SHIP_HEAD)
+    engine.process_orders(orders, engine.Settings(server, "u", "p"), numbers())
+    assert orders[0].status == "Created", orders[0].message
+    post = [b for _, _, b in FakeFusion.received if b][0]
+    assert post["ShippingInstructions"] == "Call before delivery"
+    assert post["PackingInstructions"] == "Shrink wrap pallets"
+    assert post["FreightTermsCode"] == "COLLECT"
+    assert post["ShippingCarrierId"] == 5001
+    assert post["ShippingMode"] == "Parcel" and post["ShippingServiceLevel"] == "Ground"
+    m = orders[1].message
+    assert orders[1].status == "Invalid"
+    assert "Freight terms 'Free' not found" in m and "Collect, Prepaid" in m
+    assert "Ship method 'FedEx Air' not found" in m and "UPS Parcel Ground" in m

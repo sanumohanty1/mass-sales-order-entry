@@ -10,6 +10,7 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
 from . import __version__, config, engine
+from .numbering import OrderNumberer, clean_initials
 
 
 class SettingsDialog(tk.Toplevel):
@@ -21,11 +22,12 @@ class SettingsDialog(tk.Toplevel):
         self.grab_set()
         self.result = None
         self.vars = {k: tk.StringVar(value=data.get(k, "")) for k in
-                     ("base_url", "username", "password", "source_system", "currency", "default_uom")}
+                     ("base_url", "username", "password", "initials", "source_system", "currency", "default_uom")}
         rows = [
             ("Fusion URL", "base_url", "e.g. https://abcd-dev1.fa.us2.oraclecloud.com"),
             ("Username", "username", ""),
             ("Password", "password", "Saved in Windows Credential Manager"),
+            ("Your initials", "initials", "Start of each order number, e.g. AM20261213100"),
             ("Source system", "source_system", "Order source system code (OPS by default)"),
             ("Currency", "currency", "Used when the sheet has no Currency column"),
             ("Default UOM", "default_uom", "Used when a row's UOM is blank"),
@@ -48,6 +50,7 @@ class SettingsDialog(tk.Toplevel):
     def values(self) -> dict:
         v = {k: var.get().strip() for k, var in self.vars.items()}
         v["password"] = self.vars["password"].get()
+        v["initials"] = clean_initials(v["initials"])
         if v["base_url"] and not v["base_url"].startswith("http"):
             v["base_url"] = "https://" + v["base_url"]
         return v
@@ -65,8 +68,12 @@ class SettingsDialog(tk.Toplevel):
 
     def ok(self):
         v = self.values()
-        if not (v["base_url"] and v["username"] and v["password"]):
-            messagebox.showwarning("Missing details", "URL, username and password are required.", parent=self)
+        if not (v["base_url"] and v["username"] and v["password"] and v["initials"]):
+            messagebox.showwarning("Missing details", "URL, username, password and initials are required.",
+                                   parent=self)
+            return
+        if len(v["initials"]) > 5:
+            messagebox.showwarning("Initials", "Use at most 5 letters for initials.", parent=self)
             return
         self.result = v
         self.destroy()
@@ -76,7 +83,7 @@ class App(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title(f"Mass Sales Order Entry for Oracle Fusion  v{__version__}")
-        self.geometry("900x560")
+        self.geometry("1040x580")
         self.minsize(760, 460)
         self.settings = config.load()
         self.file_var = tk.StringVar()
@@ -87,7 +94,8 @@ class App(tk.Tk):
         self._build()
         self._refresh_conn()
         self.after(150, self._poll)
-        if not (self.settings["base_url"] and self.settings["username"] and self.settings["password"]):
+        if not (self.settings["base_url"] and self.settings["username"] and self.settings["password"]
+                and self.settings.get("initials")):
             self.after(300, self.edit_settings)
 
     # ---- layout
@@ -113,9 +121,9 @@ class App(tk.Tk):
         self.progress = ttk.Progressbar(actions, mode="determinate")
         self.progress.pack(side="left", fill="x", expand=True, padx=(12, 0))
 
-        cols = ("rows", "customer", "po", "lines", "status", "order", "message")
-        heads = ("Rows", "Customer", "Customer PO", "Lines", "Status", "Fusion Order #", "Message")
-        widths = (70, 150, 120, 50, 70, 110, 330)
+        cols = ("rows", "customer", "po", "lines", "status", "source", "order", "message")
+        heads = ("Rows", "Customer", "Customer PO", "Lines", "Status", "Order # sent", "Fusion Order #", "Message")
+        widths = (60, 140, 110, 45, 65, 125, 100, 330)
         tf = ttk.Frame(self, padding=(10, 0, 10, 0))
         tf.pack(fill="both", expand=True)
         self.tree = ttk.Treeview(tf, columns=cols, show="headings")
@@ -172,7 +180,8 @@ class App(tk.Tk):
             messagebox.showwarning("No file", "Choose an order spreadsheet first.")
             return
         s = self.settings
-        if not validate_only and not (s.get("base_url") and s.get("username") and s.get("password")):
+        if not validate_only and not (s.get("base_url") and s.get("username") and s.get("password")
+                                      and s.get("initials")):
             self.edit_settings()
             return
         try:
@@ -186,7 +195,8 @@ class App(tk.Tk):
             return
         if not validate_only:
             valid = sum(1 for o in orders if o.status != "Invalid")
-            msg = f"Create and submit {valid} order(s) in\n{s['base_url']}?"
+            first = OrderNumberer(s["initials"], config.sequence_file()).peek()
+            msg = f"Create and submit {valid} order(s) in\n{s['base_url']}?\n\nFirst order number: {first}"
             if valid < len(orders):
                 msg += f"\n\n{len(orders) - valid} order(s) have errors and will be skipped."
             if not messagebox.askyesno("Confirm", msg):
@@ -200,20 +210,22 @@ class App(tk.Tk):
         settings = engine.Settings(s.get("base_url", ""), s.get("username", ""), s.get("password", ""),
                                    s.get("source_system") or "OPS", s.get("currency") or "USD",
                                    s.get("default_uom") or "Each")
+        numberer = OrderNumberer(s.get("initials") or "XX", config.sequence_file())
         self.worker = threading.Thread(target=self._work,
-                                       args=(path, orders, settings, batch, validate_only), daemon=True)
+                                       args=(path, orders, settings, batch, validate_only, numberer),
+                                       daemon=True)
         self.worker.start()
 
-    def _work(self, path, orders, settings, batch, validate_only):
+    def _work(self, path, orders, settings, batch, validate_only, numberer):
         try:
             engine.process_orders(
-                orders, settings, batch,
+                orders, settings, numberer.next,
                 progress=lambda i, n, o: self.events.put(("row", i, n, o)),
                 validate_only=validate_only, should_stop=self.stop_flag.is_set)
             p = Path(path)
             suffix = "check" if validate_only else "results"
             out = p.with_name(f"{p.stem}_{suffix}_{batch}.xlsx")
-            engine.write_results(path, orders, str(out), batch)
+            engine.write_results(path, orders, str(out))
             self.events.put(("done", orders, str(out)))
         except Exception as exc:
             self.events.put(("error", exc))
@@ -238,7 +250,7 @@ class App(tk.Tk):
                     tag = "ok" if o.status in ("Created", "Valid") else "bad"
                     self.tree.insert("", "end", tags=(tag,), values=(
                         rows, o.header.get("customer") or "", o.header.get("customer_po") or "",
-                        len(o.rows), o.status, o.order_number, o.message))
+                        len(o.rows), o.status, o.source_ref, o.order_number, o.message))
                     self.progress.configure(value=i)
                     self.status_var.set(f"Processed {i} of {n} orders…")
                 elif ev[0] == "done":

@@ -24,6 +24,7 @@ def config_file() -> Path:
 DEFAULTS = {
     "base_url": "",
     "username": "",
+    "initials": "",
     "source_system": "OPS",
     "currency": "USD",
     "default_uom": "Each",
@@ -59,3 +60,7 @@ def forget_password(username: str) -> None:
         keyring.delete_password(SERVICE, username)
     except Exception:
         pass
+
+
+def sequence_file() -> Path:
+    return config_dir() / "order_sequence.json"

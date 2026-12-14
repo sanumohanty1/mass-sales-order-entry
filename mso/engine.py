@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import difflib
 import re
 from dataclasses import dataclass, field
 from typing import Callable, Iterable
@@ -32,10 +33,15 @@ COLUMN_ALIASES = {
     "ship_to_name": ["shiptocustomername", "shiptocustomer", "shiptoname"],
     "ship_to_address": ["shiptoaddress", "shiptocustomeraddress"],
     "ship_to_site": ["shiptosite", "shiptositenumber", "shiptositeid"],
+    "shipping_instructions": ["shippinginstructions", "shipinstructions", "shippinginstruction"],
+    "packing_instructions": ["packinginstructions", "packinstructions", "packinginstruction"],
+    "freight_terms": ["freightterms", "freightterm", "freighttermscode"],
+    "ship_method": ["shipmethod", "shippingmethod", "shipvia"],
 }
 
 HEADER_KEYS = ["business_unit", "customer", "order_type", "customer_po", "currency",
-               "bill_to_name", "bill_to_account", "ship_to_name", "ship_to_address", "ship_to_site"]
+               "bill_to_name", "bill_to_account", "ship_to_name", "ship_to_address", "ship_to_site",
+               "shipping_instructions", "packing_instructions", "freight_terms", "ship_method"]
 REQUIRED = ["business_unit", "customer", "order_type", "line_number", "item", "quantity"]
 
 
@@ -58,6 +64,10 @@ class Order:
     message: str = ""
     ship_to: dict | None = None   # resolved shipToCustomer entry
     order_type_code: str | None = None
+    freight_terms_code: str | None = None
+    ship_method: dict | None = None
+    ship_to_used: str = ""
+    source_ref: str = ""
     notes: list[str] = field(default_factory=list)
 
     @property
@@ -235,31 +245,94 @@ def ship_to_from_sheet(h: dict) -> dict:
     return ship
 
 
-def _addr_key(text) -> str:
-    return re.sub(r"[^a-z0-9]", "", str(text or "").lower())
+# ---- address normalisation for matching
+
+_ABBREV = {
+    "street": "st", "str": "st", "avenue": "ave", "av": "ave", "drive": "dr", "road": "rd",
+    "boulevard": "blvd", "lane": "ln", "court": "ct", "circle": "cir", "place": "pl",
+    "parkway": "pkwy", "pky": "pkwy", "highway": "hwy", "terrace": "ter", "trail": "trl",
+    "way": "way", "square": "sq", "expressway": "expy", "freeway": "fwy", "center": "ctr",
+    "centre": "ctr", "plaza": "plz", "point": "pt", "crossing": "xing", "mount": "mt",
+    "north": "n", "south": "s", "east": "e", "west": "w", "northeast": "ne",
+    "northwest": "nw", "southeast": "se", "southwest": "sw",
+}
+_UNIT_WORDS = r"(suite|ste|unit|apt|apartment|bldg|building|floor|fl|room|rm|dept|#)"
+
+
+def street_tokens(line) -> list[str]:
+    """'44201 Nobel Drive, Suite 200' -> ['44201', 'nobel', 'dr']"""
+    s = str(line or "").lower()
+    s = re.split(r"\b" + _UNIT_WORDS + r"\b|#", s)[0]
+    s = re.sub(r"[^a-z0-9 ]", " ", s)
+    return [_ABBREV.get(t, t) for t in s.split()]
+
+
+def _street_number(tokens: list[str]) -> str:
+    return tokens[0] if tokens and re.match(r"^\d+[a-z]?$", tokens[0]) else ""
+
+
+def describe_address(a: dict) -> str:
+    bits = [a.get("Address1"), a.get("City"),
+            " ".join(x for x in (a.get("State"), a.get("PostalCode")) if x)]
+    return ", ".join(str(b) for b in bits if b)
+
+
+def _candidates_text(addresses: list[dict], limit: int = 10) -> str:
+    ship = [a for a in addresses if _is_ship_to(a)] or addresses
+    rows = [f"site {a.get('AddressNumber')}: {describe_address(a)}" for a in ship[:limit]]
+    more = f" (+{len(ship) - limit} more)" if len(ship) > limit else ""
+    return "; ".join(rows) + more
 
 
 def match_site(addresses: list[dict], sheet_address: str | None, site_number: str | None):
-    """Pick one Fusion address. Returns (address or None, problem text)."""
+    """Pick one Fusion address. Returns (address or None, problem text, warning text)."""
     if site_number:
         hits = [a for a in addresses if _text_id(a.get("AddressNumber") or "") == site_number]
-        if len(hits) == 1:
-            return hits[0], ""
-        return None, f"site number {site_number} not found for this customer"
+        if len(hits) != 1:
+            return None, (f"site number {site_number} not found for this customer. "
+                          f"Ship-to sites: {_candidates_text(addresses)}"), ""
+        warn = ""
+        if sheet_address:
+            best, _, _ = _best_address(addresses, sheet_address)
+            if best is not hits[0]:
+                warn = (f"Ship To Address '{sheet_address}' does not match site {site_number} "
+                        f"({describe_address(hits[0])}); site number was used")
+        return hits[0], "", warn
     if not sheet_address:
-        return None, ""
+        return None, "", ""
+    best, problem, _ = _best_address(addresses, sheet_address)
+    if best is None:
+        return None, f"{problem}. Ship-to sites: {_candidates_text(addresses)}", ""
+    return best, "", ""
+
+
+def _best_address(addresses: list[dict], sheet_address: str):
     want = parse_address(sheet_address)
-    a1, pc = _addr_key(want.get("Address1")), (want.get("PostalCode") or "")[:5]
-    hits = [a for a in addresses if _addr_key(a.get("Address1")) == a1
-            and (not pc or str(a.get("PostalCode") or "")[:5] == pc)]
-    if len(hits) > 1:
-        ship_hits = [a for a in hits if _is_ship_to(a)]
-        hits = ship_hits or hits
-    if len(hits) == 1:
-        return hits[0], ""
-    if not hits:
-        return None, f"no address of this customer matches '{sheet_address}'"
-    return None, f"{len(hits)} addresses match '{sheet_address}'; add a Ship To Site number"
+    wt = street_tokens(want.get("Address1"))
+    wnum = _street_number(wt)
+    wzip = (want.get("PostalCode") or "")[:5]
+    pool = [a for a in addresses if not wzip or str(a.get("PostalCode") or "")[:5] == wzip]
+    if wnum:
+        pool = [a for a in pool if _street_number(street_tokens(a.get("Address1"))) == wnum]
+    if not pool:
+        return None, f"no address of this customer matches '{sheet_address}'", 0
+    exact = [a for a in pool if street_tokens(a.get("Address1")) == wt]
+    if len(exact) > 1:
+        exact = [a for a in exact if _is_ship_to(a)] or exact
+    if len(exact) == 1:
+        return exact[0], "", 1.0
+    if len(exact) > 1:
+        return None, f"{len(exact)} addresses match '{sheet_address}'; add a Ship To Site number", 1.0
+    scored = sorted(((difflib.SequenceMatcher(None, " ".join(wt),
+                                              " ".join(street_tokens(a.get("Address1")))).ratio(), i, a)
+                     for i, a in enumerate(pool)), key=lambda x: -x[0])
+    top = scored[0]
+    second = scored[1][0] if len(scored) > 1 else 0
+    if top[0] >= 0.85 and top[0] - second >= 0.1:
+        return top[2], "", top[0]
+    if top[0] >= 0.85:
+        return None, f"more than one address is close to '{sheet_address}'; add a Ship To Site number", top[0]
+    return None, f"no address of this customer matches '{sheet_address}'", top[0]
 
 
 def _is_ship_to(addr: dict) -> bool:
@@ -272,6 +345,29 @@ def _is_ship_to(addr: dict) -> bool:
 ACCOUNTS_PATH = "/crmRestApi/resources/11.13.18.05/accounts"
 
 
+def _get_all(session, settings, path: str, params: dict, max_pages: int = 20):
+    """GET a Fusion collection, following hasMore. Returns (items or None, problem)."""
+    url = settings.base_url.rstrip("/") + path
+    items, offset = [], 0
+    for _ in range(max_pages):
+        p = dict(params, onlyData="true", offset=offset)
+        p.setdefault("limit", 500)
+        try:
+            r = session.get(url, timeout=60, auth=(settings.username, settings.password),
+                            headers={"Accept": "application/json"}, params=p)
+        except requests.RequestException as exc:
+            return None, f"lookup failed: {exc}"
+        if r.status_code != 200:
+            return None, f"lookup not available ({_error_text(r)[:200]})"
+        data = r.json()
+        got = data.get("items", [])
+        items.extend(got)
+        if not data.get("hasMore") or not got:
+            break
+        offset += len(got)
+    return items, ""
+
+
 class ShipToResolver:
     """Look up the ship-to customer's addresses in Fusion to find the site id."""
 
@@ -282,26 +378,19 @@ class ShipToResolver:
     def _addresses(self, name: str):
         if name in self.cache:
             return self.cache[name]
-        url = self.settings.base_url.rstrip("/") + ACCOUNTS_PATH
         q = name.replace("'", "''")
-        try:
-            r = self.session.get(url, timeout=60, auth=(self.settings.username, self.settings.password),
-                                 headers={"Accept": "application/json"},
-                                 params={"q": f"OrganizationName='{q}'", "expand": "Address,Address.AddressPurpose",
-                                         "onlyData": "true", "limit": 25})
-        except requests.RequestException as exc:
-            res = (None, f"address lookup failed: {exc}")
+        items, problem = _get_all(self.session, self.settings, ACCOUNTS_PATH,
+                                  {"q": f"OrganizationName='{q}'",
+                                   "expand": "Address,Address.AddressPurpose", "limit": 25}, max_pages=1)
+        if items is None:
+            res = (None, f"address {problem}")
         else:
-            if r.status_code != 200:
-                res = (None, f"address lookup not available ({_error_text(r)[:200]})")
-            else:
-                items = r.json().get("items", [])
-                addrs = []
-                for acct in items:
-                    for a in acct.get("Address") or []:
-                        a["_PartyId"] = acct.get("PartyId")
-                        addrs.append(a)
-                res = (addrs, "" if items else f"customer '{name}' not found")
+            addrs = []
+            for acct in items:
+                for a in acct.get("Address") or []:
+                    a["_PartyId"] = acct.get("PartyId")
+                    addrs.append(a)
+            res = (addrs, "" if items else f"customer '{name}' not found")
         self.cache[name] = res
         return res
 
@@ -314,30 +403,37 @@ class ShipToResolver:
         addrs, problem = self._addresses(str(h["ship_to_name"]))
         site_no = _text_id(h["ship_to_site"]) if h.get("ship_to_site") not in (None, "") else None
         if addrs is None:
-            if site_no and not h.get("ship_to_address"):
+            if site_no:
                 order.errors.append(f"Ship-to: could not look up site {site_no}, {problem}")
                 return
             order.ship_to = base
             order.notes.append(f"Ship-to sent as text, {problem}")
             return
-        hit, problem = match_site(addrs, h.get("ship_to_address"), site_no)
+        if not addrs:
+            order.errors.append(f"Ship-to: {problem or 'customer has no addresses'}")
+            return
+        hit, problem, warn = match_site(addrs, h.get("ship_to_address"), site_no)
         if hit is None:
             order.errors.append(f"Ship-to: {problem}")
             return
         order.ship_to = {"PartyName": str(h["ship_to_name"]), "SiteId": hit.get("AddressId")}
         if hit.get("_PartyId"):
             order.ship_to["PartyId"] = hit["_PartyId"]
-        order.notes.append(f"Ship-to site {hit.get('AddressNumber') or hit.get('AddressId')}")
+        order.ship_to_used = f"Site {hit.get('AddressNumber') or hit.get('AddressId')}: {describe_address(hit)}"
+        order.notes.append(f"Ship-to {order.ship_to_used}")
+        if warn:
+            order.notes.append("Warning: " + warn)
 
 
 LOOKUPS_PATH = "/fscmRestApi/resources/11.13.18.05/fndStaticLookups"
 
 
-class OrderTypeResolver:
-    """Translate the order type shown on the order page (e.g. 'Standard Order') into its code."""
+class LookupResolver:
+    """Translate a value shown on the order page (e.g. 'Standard Order') into its lookup code."""
 
-    def __init__(self, session: requests.Session, settings: "Settings"):
+    def __init__(self, session, settings, lookup_types: list[str], label: str):
         self.session, self.settings = session, settings
+        self.lookup_types, self.label = lookup_types, label
         self.loaded = False
         self.by_text: dict[str, str] = {}
         self.names: list[str] = []
@@ -345,56 +441,101 @@ class OrderTypeResolver:
 
     def _load(self):
         self.loaded = True
-        url = self.settings.base_url.rstrip("/") + LOOKUPS_PATH
-        try:
-            r = self.session.get(url, timeout=60, auth=(self.settings.username, self.settings.password),
-                                 headers={"Accept": "application/json"},
-                                 params={"finder": "LookupTypeFinder;BindLookupType=ORA_DOO_ORDER_TYPES",
-                                         "onlyData": "true", "limit": 500})
-        except requests.RequestException as exc:
-            self.problem = f"order type lookup failed: {exc}"
-            return
-        if r.status_code != 200:
-            self.problem = f"order type lookup not available ({_error_text(r)[:200]})"
-            return
-        for it in r.json().get("items", []):
-            if it.get("EnabledFlag") not in (None, "Y", True):
+        last_problem = ""
+        for lt in self.lookup_types:
+            items, problem = _get_all(self.session, self.settings, LOOKUPS_PATH,
+                                      {"finder": f"LookupTypeFinder;BindLookupType={lt}"})
+            if items is None:
+                last_problem = problem
                 continue
-            code, meaning = it.get("LookupCode"), it.get("Meaning")
-            if not code:
-                continue
-            self.by_text[str(code).strip().upper()] = code
-            if meaning:
-                self.by_text[str(meaning).strip().upper()] = code
-                self.names.append(str(meaning))
-        if not self.by_text:
-            self.problem = "no order types returned by Fusion"
+            for it in items:
+                if it.get("EnabledFlag") not in (None, "Y", True):
+                    continue
+                code, meaning = it.get("LookupCode"), it.get("Meaning")
+                if not code:
+                    continue
+                self.by_text[str(code).strip().upper()] = code
+                if meaning:
+                    self.by_text[str(meaning).strip().upper()] = code
+                    self.names.append(str(meaning))
+            if self.by_text:
+                return
+        self.problem = f"{self.label} {last_problem or 'lookup returned no values'}"
 
-    def resolve(self, order: Order) -> None:
+    def code_for(self, value: str, order: Order) -> str | None:
+        """Return the code, or None after recording an error. Falls back to the raw value."""
         if not self.loaded:
             self._load()
-        value = str(order.header.get("order_type") or "").strip()
-        if not value:
-            return
+        value = str(value).strip()
         if self.problem:
-            order.order_type_code = value
-            order.notes.append(f"Order type sent as written, {self.problem}")
-            return
+            order.notes.append(f"{self.label.capitalize()} sent as written, {self.problem}")
+            return value
         code = self.by_text.get(value.upper())
         if code is None:
-            order.errors.append(f"Order type '{value}' not found in Fusion. Valid order types: "
-                                + ", ".join(sorted(self.names)))
+            order.errors.append(f"{self.label.capitalize()} '{value}' not found in Fusion. Valid values: "
+                                + ", ".join(sorted(set(self.names))))
+        return code
+
+
+CARRIERS_PATH = "/fscmRestApi/resources/11.13.18.05/carriers"
+
+
+def _ship_key(text) -> str:
+    return re.sub(r"[^a-z0-9]", "", str(text or "").lower())
+
+
+class ShipMethodResolver:
+    """Turn a shipping method as shown in Fusion (e.g. 'UPS Parcel Ground') into carrier, mode and service level."""
+
+    def __init__(self, session, settings):
+        self.session, self.settings = session, settings
+        self.loaded = False
+        self.methods: dict[str, dict] = {}
+        self.names: list[str] = []
+        self.problem = ""
+
+    def _load(self):
+        self.loaded = True
+        items, problem = _get_all(self.session, self.settings, CARRIERS_PATH,
+                                  {"expand": "shippingMethods", "limit": 200})
+        if items is None:
+            self.problem = f"ship method {problem}"
             return
-        order.order_type_code = code
+        for c in items:
+            if c.get("ActiveFlag") is False:
+                continue
+            carrier = c.get("CarrierName") or c.get("PartyName") or ""
+            for m in c.get("shippingMethods") or []:
+                if m.get("ActiveFlag") is False:
+                    continue
+                entry = {"ShippingCarrierId": c.get("CarrierId"),
+                         "ShippingMode": m.get("ModeOfTransport"),
+                         "ShippingServiceLevel": m.get("ServiceLevel")}
+                display = " ".join(x for x in (carrier, m.get("ModeOfTransport"), m.get("ServiceLevel")) if x)
+                self.names.append(display)
+                for k in (display, m.get("ShipMethodCode"),
+                          " ".join(x for x in (carrier, m.get("ServiceLevel"), m.get("ModeOfTransport")) if x)):
+                    if k:
+                        self.methods.setdefault(_ship_key(k), entry)
+        if not self.methods:
+            self.problem = "no shipping methods returned by Fusion"
+
+    def resolve(self, value: str, order: Order) -> dict | None:
+        if not self.loaded:
+            self._load()
+        if self.problem:
+            order.errors.append(f"Ship method '{value}' could not be checked: {self.problem}")
+            return None
+        hit = self.methods.get(_ship_key(value))
+        if hit is None:
+            order.errors.append(f"Ship method '{value}' not found in Fusion. Valid values: "
+                                + ", ".join(sorted(set(self.names))[:40]))
+        return hit
 
 
 def _num(v):
     f = float(v)
     return int(f) if f.is_integer() else f
-
-
-def source_number(batch_id: str, index: int) -> str:
-    return f"MSO-{batch_id}-{index:04d}"
 
 
 def build_payload(order: Order, settings: Settings, src_number: str) -> dict:
@@ -426,6 +567,16 @@ def build_payload(order: Order, settings: Settings, src_number: str) -> dict:
     ship = order.ship_to if order.ship_to is not None else ship_to_from_sheet(h)
     if ship:
         payload["shipToCustomer"] = [ship]
+    if h.get("shipping_instructions"):
+        payload["ShippingInstructions"] = str(h["shipping_instructions"])
+    if h.get("packing_instructions"):
+        payload["PackingInstructions"] = str(h["packing_instructions"])
+    if order.freight_terms_code:
+        payload["FreightTermsCode"] = order.freight_terms_code
+    elif h.get("freight_terms"):
+        payload["FreightTerms"] = str(h["freight_terms"])
+    if order.ship_method:
+        payload.update(order.ship_method)
     for row in order.rows:
         v = row.values
         line_no = str(_as_int(v["line_number"]))
@@ -507,14 +658,18 @@ def test_connection(settings: Settings) -> tuple[bool, str]:
     return False, _error_text(resp)
 
 
-def process_orders(orders: list[Order], settings: Settings, batch_id: str,
+def process_orders(orders: list[Order], settings: Settings, next_number: Callable[[], str],
                    progress: Callable[[int, int, Order], None] | None = None,
                    validate_only: bool = False,
                    should_stop: Callable[[], bool] | None = None) -> None:
+    """Check and create orders. next_number() hands out the order number for each order sent."""
     session = requests.Session()
     online = bool(settings.base_url and settings.password)
-    resolver = ShipToResolver(session, settings) if online else None
-    types = OrderTypeResolver(session, settings) if online else None
+    ship_to = ShipToResolver(session, settings) if online else None
+    types = LookupResolver(session, settings, ["ORA_DOO_ORDER_TYPES"], "order type") if online else None
+    freight = LookupResolver(session, settings, ["ORA_FREIGHT_TERMS", "FREIGHT_TERMS"],
+                             "freight terms") if online else None
+    methods = ShipMethodResolver(session, settings) if online else None
     total = len(orders)
     for i, order in enumerate(orders, start=1):
         if should_stop and should_stop():
@@ -522,9 +677,15 @@ def process_orders(orders: list[Order], settings: Settings, batch_id: str,
                 if not o.status:
                     o.status, o.message = "Skipped", "Run was stopped"
             break
-        if order.status != "Invalid" and resolver:
-            types.resolve(order)
-            resolver.resolve(order)
+        h = order.header
+        if order.status != "Invalid" and online:
+            if h.get("order_type"):
+                order.order_type_code = types.code_for(h["order_type"], order)
+            if h.get("freight_terms"):
+                order.freight_terms_code = freight.code_for(h["freight_terms"], order)
+            if h.get("ship_method"):
+                order.ship_method = methods.resolve(str(h["ship_method"]), order)
+            ship_to.resolve(order)
             if order.errors:
                 order.status, order.message = "Invalid", "; ".join(order.errors)
         if order.status != "Invalid":
@@ -532,7 +693,8 @@ def process_orders(orders: list[Order], settings: Settings, batch_id: str,
             if validate_only:
                 order.status, order.message = "Valid", "Passed checks (not sent)" + notes
             else:
-                payload = build_payload(order, settings, source_number(batch_id, i))
+                order.source_ref = next_number()
+                payload = build_payload(order, settings, order.source_ref)
                 ok, number, msg = create_order(session, settings, payload)
                 order.status = "Created" if ok else "Failed"
                 order.order_number, order.message = number, msg + (notes if ok else "")
@@ -542,14 +704,14 @@ def process_orders(orders: list[Order], settings: Settings, batch_id: str,
 
 # ---------------------------------------------------------------- results
 
-def write_results(input_path: str, orders: list[Order], out_path: str, batch_id: str) -> None:
-    """Copy the input workbook and add Status, Order Number, Source Ref and Message columns."""
+def write_results(input_path: str, orders: list[Order], out_path: str) -> None:
+    """Copy the input workbook and add result columns."""
     wb = openpyxl.load_workbook(input_path)
     ws = wb.worksheets[0]
     last_col = ws.max_column
     while last_col > 1 and ws.cell(1, last_col).value in (None, ""):
         last_col -= 1
-    titles = ["Result Status", "Fusion Order Number", "Source Reference", "Result Message"]
+    titles = ["Result Status", "Fusion Order Number", "Source Order Number", "Ship-To Used", "Result Message"]
     for j, t in enumerate(titles, start=1):
         c = ws.cell(1, last_col + j, t)
         c.font = openpyxl.styles.Font(bold=True)
@@ -557,14 +719,14 @@ def write_results(input_path: str, orders: list[Order], out_path: str, batch_id:
         "Created": "C6EFCE", "Valid": "C6EFCE",
         "Failed": "FFC7CE", "Invalid": "FFC7CE", "Skipped": "FFEB9C",
     }
-    for i, order in enumerate(orders, start=1):
+    for order in orders:
         for row in order.rows:
-            vals = [order.status, order.order_number,
-                    source_number(batch_id, i) if order.status in ("Created", "Failed") else "",
-                    order.message]
+            vals = [order.status, order.order_number, order.source_ref, order.ship_to_used, order.message]
             for j, val in enumerate(vals, start=1):
                 c = ws.cell(row.excel_row, last_col + j, val)
                 if j == 1 and order.status in fills:
                     c.fill = openpyxl.styles.PatternFill("solid", fgColor=fills[order.status])
-    ws.column_dimensions[openpyxl.utils.get_column_letter(last_col + 4)].width = 80
+    widths = [14, 18, 20, 45, 90]
+    for j, w in enumerate(widths, start=1):
+        ws.column_dimensions[openpyxl.utils.get_column_letter(last_col + j)].width = w
     wb.save(out_path)

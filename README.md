@@ -10,7 +10,10 @@ Oracle Fusion Cloud Order Management through the `salesOrdersForOrderHub` REST A
    click **More info → Run anyway**.
 3. On first run, enter:
    * **Fusion URL**, for example `https://abcd-dev1.fa.us2.oraclecloud.com`
-   * **Username** and **Password** (basic auth). Click **Test connection**, then **Save**.
+   * **Username** and **Password** (basic auth)
+   * **Your initials** (start of every order number)
+
+   Click **Test connection**, then **Save**.
 
    The URL and username are saved in `%APPDATA%\MassSalesOrderEntry\settings.json`.
    The password is saved in **Windows Credential Manager** (entry `MassSalesOrderEntry`), never in a plain file.
@@ -32,8 +35,12 @@ Use `Order_Template.xlsx`. The first sheet is read; column order does not matter
 | Bill To Customer Name | No | `billToCustomer.PartyName` |
 | Bill To Customer Account | No | `billToCustomer.AccountNumber` |
 | Ship To Customer Name | No | `shipToCustomer.PartyName` |
-| Ship To Address | No | matched to the customer's site, sent as `shipToCustomer.SiteId` |
-| Ship To Site | No | the customer's site number; looked up in Fusion and sent as `shipToCustomer.SiteId` |
+| Ship To Site | No | the customer's site number; looked up in Fusion and sent as `shipToCustomer.SiteId`. Wins over Ship To Address |
+| Ship To Address | No | matched to one of the customer's sites (see below), sent as `shipToCustomer.SiteId` |
+| Shipping Instructions | No | `ShippingInstructions` |
+| Packing Instructions | No | `PackingInstructions` |
+| Freight Terms | No | name as shown in Fusion; looked up and sent as `FreightTermsCode` |
+| Ship Method | No | as shown in Fusion, e.g. `UPS Parcel Ground`; sent as `ShippingCarrierId`, `ShippingMode`, `ShippingServiceLevel` |
 | Order Type | Yes | the order type name shown on the order page (or its code); looked up and sent as `TransactionTypeCode` |
 | Customer Purchase Order | No | `CustomerPONumber` |
 | Requested Date | No | line `RequestedShipDate` |
@@ -45,14 +52,27 @@ Use `Order_Template.xlsx`. The first sheet is read; column order does not matter
 | Warehouse | No | line `RequestedFulfillmentOrganizationCode` |
 | Currency | No (default *USD*) | `TransactionalCurrencyCode` |
 
-**Ship-to lookup:** when a ship-to name and Ship To Site number are given, the app finds that site
-number among the customer's addresses in Fusion and sends its id; an unknown site number flags the order.
-If you use Ship To Address instead, the app reads that customer's
-addresses from Fusion (`/crmRestApi/resources/11.13.18.05/accounts`) and picks the one whose first
-address line and 5-digit ZIP match, e.g. `44201 NOBEL DR,Alameda,Fremont, CA 94538` matches
-`44201 Nobel Dr`, ZIP `94538`. If no address matches, that order is flagged and not sent. If the user
-is not allowed to read accounts, the address is sent as text and Fusion resolves it. **Check file only**
-also runs this lookup when a connection is saved, so you can check ship-tos before creating orders.
+**Ship-to lookup:** the app reads the ship-to customer's addresses from Fusion
+(`/crmRestApi/resources/11.13.18.05/accounts`).
+* With a **Ship To Site** number, that site is used. If a Ship To Address is also given and points to a
+  different site, the result message carries a warning.
+* With only a **Ship To Address** (`street, [extra], city, ST 12345`), the app compares street number,
+  street name and 5-digit ZIP. Common abbreviations count as the same (Drive/Dr, Street/St, North/N, …)
+  and suite, unit or floor details are ignored. If no exact match, a close spelling is accepted only when
+  one address is clearly the best. Otherwise the order is stopped and the message lists the customer's
+  ship-to sites with their numbers.
+* The site used is written to the **Ship-To Used** column of the results file. **Check file only**
+  shows it too, so you can review matches before creating orders.
+* The app never creates new addresses in Fusion.
+
+**Freight terms and ship method:** freight terms are looked up like order type. Ship methods are read
+from `/fscmRestApi/resources/11.13.18.05/carriers?expand=shippingMethods`; an unknown value stops the
+order and the message lists valid values.
+
+**Order numbers:** each order is sent with source order number `<initials><YYYYMMDD><n>`, where n starts
+at 100 each day and goes up by 1 per order sent, e.g. `AM20261213100`. Each user enters their initials once
+in Connection settings; the last number is remembered in `%APPDATA%\MassSalesOrderEntry\order_sequence.json`,
+so a second run the same day carries on. Orders that fail in Fusion still use up their number.
 
 **Order type lookup:** the app reads the order types from Fusion (lookup `ORA_DOO_ORDER_TYPES`
 via `/fscmRestApi/resources/11.13.18.05/fndStaticLookups`) and converts the name to its code. An unknown
@@ -60,11 +80,9 @@ order type flags the order and the message lists the valid names. If the lookup 
 value is sent as written.
 
 **Grouping rule:** a row with `Line# = 1` starts a new order. Following rows with Line# 2, 3, … are
-lines of that order. Header values (business unit, customer, bill-to, ship-to, order type, PO, currency) are taken
+lines of that order. Order-level values (business unit, customer, bill-to, ship-to, order type, PO, currency, instructions, freight terms, ship method) are taken
 from line 1; if a later line has a different value, that order is flagged and not sent.
 
-Each order gets a unique source reference `MSO-<timestamp>-<n>` (source system `OPS` by default,
-changeable in settings), shown in the results file so you can trace it in Fusion.
 
 ## Building from source
 
