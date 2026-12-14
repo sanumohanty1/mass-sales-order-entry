@@ -149,6 +149,9 @@ class FakeFusion(BaseHTTPRequestHandler):
                 {"LookupCode": "OLD", "Meaning": "Old Type", "EnabledFlag": "N"}]}
         elif "customerAccountSitesLOV" in path:
             f = dict(x.split("=", 1) for x in qs["finder"].split(";", 1)[1].split(","))
+            if "SitePurpose" not in f:
+                self.send_response(400); self.end_headers()
+                self.wfile.write(b"Attribute bindSitePurpose is required."); return
             rows = [a for a in ACCOUNTS if ("AccountNumber" not in f or a["AccountNumber"] == f["AccountNumber"])
                     and ("CustomerName" not in f or a["CustomerName"] == f["CustomerName"])]
             body = {"items": rows}
@@ -505,3 +508,8 @@ def test_sales_accounts_resource_forbidden(tmp_path, server):
 def test_not_found_message_explains_lookup(tmp_path, server):
     o, _ = run(tmp_path, server, cust_row("NOBODY INC"))
     assert "Customer 'NOBODY INC' not found in Fusion" in o.message
+
+
+def test_duplicate_error_not_repeated(tmp_path, server):
+    o, _ = run(tmp_path, server, cust_row("DUP CO", ship_name="DUP CO", addr="10 Oak St, Austin, TX 73301"))
+    assert o.message.count("customers in Fusion are named 'DUP CO'") == 1

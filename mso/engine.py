@@ -422,12 +422,26 @@ class CustomerResolver:
             return None, f"customer {problem}"
         return (items[0] if items else {}), ""
 
+    def _account_rows(self, criteria: str):
+        """customerAccountSitesLOV rows. Fusion requires a site purpose, so try bill-to then ship-to sites."""
+        problems, any_ok, rows = [], False, []
+        for purpose in ("BILL_TO", "SHIP_TO"):
+            items, problem = _get_all(self.session, self.settings, ACCOUNT_SITES_PATH,
+                                      {"finder": f"ReceivablesCustomerAccountFinder;{criteria},SitePurpose={purpose}",
+                                       "limit": 100}, max_pages=1)
+            if items is None:
+                problems.append(problem)
+                continue
+            any_ok = True
+            rows.extend(items)
+            if items:
+                break
+        return (rows if any_ok else None), (problems[0] if problems else "")
+
     def account(self, number: str):
         """Customer account by account number -> ({CustomerAccountId, PartyNumber, CustomerName} or {}, problem)."""
         if number not in self.acct_cache:
-            items, problem = _get_all(self.session, self.settings, ACCOUNT_SITES_PATH,
-                                      {"finder": f"ReceivablesCustomerAccountFinder;AccountNumber={number}",
-                                       "limit": 50}, max_pages=1)
+            items, problem = self._account_rows(f"AccountNumber={number}")
             if items is None:
                 self.acct_cache[number] = (None, f"account {problem}")
             else:
@@ -436,9 +450,7 @@ class CustomerResolver:
         return self.acct_cache[number]
 
     def accounts_for_name(self, name: str) -> str:
-        items, _ = _get_all(self.session, self.settings, ACCOUNT_SITES_PATH,
-                            {"finder": f"ReceivablesCustomerAccountFinder;CustomerName={name}", "limit": 100},
-                            max_pages=1)
+        items, _ = self._account_rows(f"CustomerName={name}")
         pairs = sorted({(str(i.get("PartyNumber")), str(i.get("AccountNumber"))) for i in items or []})
         return "; ".join(f"party {p} account {a}" for p, a in pairs)
 
@@ -834,7 +846,7 @@ def process_orders(orders: list[Order], settings: Settings, next_number: Callabl
                 order.ship_method = methods.resolve(str(h["ship_method"]), order)
             customers.resolve(order)
             if order.errors:
-                order.status, order.message = "Invalid", "; ".join(order.errors)
+                order.status, order.message = "Invalid", "; ".join(dict.fromkeys(order.errors))
         if order.status != "Invalid":
             notes = ("; " + "; ".join(order.notes)) if order.notes else ""
             if validate_only:
